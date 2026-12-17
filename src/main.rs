@@ -42,6 +42,8 @@ OPTIONS:
     --block <n>   Read size in bytes, rounded to 4096 (default 8388608)
     --ram <n>     Bytes of weights to pin in RAM (default 0, stream all)
     --budget <n>  RAM budget in GiB for `tiers` (default 12)
+    --prompt <s>  Text to send to `generate` (default: Hello)
+    --raw         `generate`: skip the chat template, encode the text as-is
 ";
 
 fn main() -> ExitCode {
@@ -124,6 +126,9 @@ fn cmd_generate(args: &[String]) -> ExitCode {
     let max_tokens = flag(args, "--tokens", 16) as usize;
     let depth = flag(args, "--depth", 2) as usize;
     let prompt = args.windows(2).find(|w| w[0] == "--prompt").map(|w| w[1].clone()).unwrap_or_else(|| "Hello".into());
+    // The file is instruction-tuned, so wrap the prompt in its chat template
+    // unless the caller explicitly wants the raw text.
+    let chat = !args.iter().any(|a| a == "--raw");
 
     println!("stratum generate");
     let tok = match tokenizer::Tokenizer::from_gguf(&path) {
@@ -140,7 +145,7 @@ fn cmd_generate(args: &[String]) -> ExitCode {
     println!("  prompt    {prompt:?}");
     println!();
 
-    let ids = tok.encode(&prompt);
+    let ids = if chat { tok.chat_prompt(&prompt) } else { tok.encode(&prompt) };
     println!("  prompt ids {ids:?}");
     let mut pos = 0usize;
     let mut out_ids: Vec<usize> = Vec::new();

@@ -100,8 +100,16 @@ impl Tokenizer {
         if let Some(b) = self.bos {
             ids.push(b);
         }
-        // SentencePiece replaces spaces with U+2581.
-        let normalized = format!("\u{2581}{}", text.replace(' ', "\u{2581}"));
+        // SentencePiece's `add_dummy_prefix`: a leading boundary marker is how
+        // it records the start of a fresh chunk of text. Text that sits inside
+        // a template must not get one, which is what `encode_body` is for.
+        ids.extend(self.encode_normalized(&format!("\u{2581}{}", text.replace(' ', "\u{2581}"))));
+        ids
+    }
+
+    /// Longest-match segmentation of already-normalised text, with no BOS.
+    fn encode_normalized(&self, normalized: &str) -> Vec<usize> {
+        let mut ids = Vec::new();
         let chars: Vec<char> = normalized.chars().collect();
         let mut i = 0usize;
 
@@ -132,6 +140,52 @@ impl Tokenizer {
                 }
             }
         }
+        ids
+    }
+
+    /// Look up a special or control piece by its literal text.
+    pub fn special(&self, piece: &str) -> Option<usize> {
+        self.piece_to_id.get(piece).copied()
+    }
+
+    /// Encode text with no BOS and no forced leading space marker.
+    ///
+    /// Used for text that sits inside a template, where the surrounding
+    /// markers already supply the separators. Spaces inside the text still
+    /// become `\u{2581}`, which is how SentencePiece stores them.
+    pub fn encode_body(&self, text: &str) -> Vec<usize> {
+        let normalized = text.replace(' ', "\u{2581}");
+        self.encode_normalized(&normalized)
+    }
+
+    /// Build the prompt an instruction-tuned Gemma 4 model expects.
+    ///
+    /// The template this model ships uses `<|turn>` / `<turn|>` markers (not
+    /// the `<start_of_turn>` / `<end_of_turn>` of Gemma 2 and 3), and opens the
+    /// model turn with an empty `thought` channel. Feeding a bare sentence to
+    /// an instruction-tuned model degrades it badly, so the wrapper is part of
+    /// correct inference, not decoration.
+    pub fn chat_prompt(&self, user: &str) -> Vec<usize> {
+        let mut ids = Vec::new();
+        if let Some(b) = self.bos {
+            ids.push(b);
+        }
+        // Each marker is pushed as its own single special token.
+        fn push(ids: &mut Vec<usize>, tok: &Tokenizer, piece: &str) {
+            if let Some(id) = tok.special(piece) {
+                ids.push(id);
+            }
+        }
+        push(&mut ids, self, "<|turn>");
+        ids.extend(self.encode_body("user\n"));
+        ids.extend(self.encode_body(user));
+        push(&mut ids, self, "<turn|>");
+        ids.extend(self.encode_body("\n"));
+        push(&mut ids, self, "<|turn>");
+        ids.extend(self.encode_body("model\n"));
+        push(&mut ids, self, "<|channel>");
+        ids.extend(self.encode_body("thought\n"));
+        push(&mut ids, self, "<channel|>");
         ids
     }
 
@@ -215,6 +269,37 @@ mod tests {
     fn decode_handles_byte_pieces() {
         let t = toy();
         assert_eq!(t.decode(&[2]), "A");
+    }
+
+    #[test]
+    fn encode_body_skips_dummy_prefix() {
+        let t = toy();
+        // A fresh chunk of text gets a leading boundary, so it matches ▁Hello.
+        assert_eq!(t.encode("Hello"), vec![0]);
+        // Text inside a template already has its boundary supplied by the
+        // markers, so no prefix is added and nothing matches here.
+        assert_eq!(t.encode_body("Hello"), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn chat_prompt_uses_gemma4_turn_markers() {
+        let mut t = toy();
+        t.bos = Some(2);
+        for (i, piece) in ["<|turn>", "<turn|>", "<|channel>", "<channel|>"]
+            .iter()
+            .enumerate()
+        {
+            t.pieces.push(piece.to_string());
+            t.scores.push(0.0);
+            t.types.push(3);
+            t.piece_to_id.insert(piece.to_string(), 3 + i);
+        }
+        let ids = t.chat_prompt("Hello world");
+        assert_eq!(ids[0], 2, "must open with bos");
+        assert_eq!(ids[1], 3, "must open the turn with <|turn>");
+        assert!(ids.contains(&4), "user turn must be closed with <turn|>");
+        assert!(ids.contains(&5), "model turn must open a <|channel>");
+        assert_eq!(*ids.last().unwrap(), 6, "must close with <channel|>");
     }
 
     #[test]
