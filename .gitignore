@@ -1,0 +1,6 @@
+/target
+**/*.rs.bk
+Cargo.lock
+stratum-io-test-*
+*.gguf
+*.bin
