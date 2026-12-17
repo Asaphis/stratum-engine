@@ -207,6 +207,31 @@ impl PassStats {
     }
 }
 
+/// Report the health of a step's activations.
+///
+/// A non-finite value means the fault happened in this step, not before it.
+/// The magnitude is printed too: activations that grow or collapse towards
+/// zero across layers point at a missing or wrongly applied scale.
+fn probe(on: bool, label: &str, v: &[f32]) {
+    if !on {
+        return;
+    }
+    let mut bad = 0usize;
+    let mut max = 0f32;
+    for x in v {
+        if !x.is_finite() {
+            bad += 1;
+        } else if x.abs() > max {
+            max = x.abs();
+        }
+    }
+    if bad > 0 {
+        eprintln!("  TRACE {label:<10} NON-FINITE {bad}/{} values", v.len());
+    } else if label == "embed" || label == "logits" || label.ends_with('0') || label.ends_with('5') {
+        eprintln!("  TRACE {label:<10} ok  max|x| = {max:.4}");
+    }
+}
+
 /// A model loaded for streaming inference.
 pub struct Model {
     arch: Arch,
@@ -218,6 +243,8 @@ pub struct Model {
     sizes: Vec<usize>,
     names: Vec<String>,
     pub n_ctx: usize,
+    /// Print a per-step activation trace. Used to locate numerical faults.
+    pub trace: bool,
 }
 
 impl Model {
@@ -378,6 +405,7 @@ impl Model {
             sizes,
             names,
             n_ctx,
+            trace: std::env::var_os("STRATUM_TRACE").is_some(),
         })
     }
 
@@ -416,6 +444,9 @@ impl Model {
         let mut error: Option<io::Error> = None;
         // Normalised hidden state, finalised once every layer has run.
         let mut h_final: Vec<f32> = Vec::new();
+        // Diagnostic: when true, report the first step whose values stop being
+        // finite, and the magnitude of the activations along the way.
+        let trace = self.trace;
 
         let result = self.pipeline.run(|chunk| {
             let t0 = Instant::now();
@@ -440,10 +471,12 @@ impl Model {
                         *d = f32::from_bits((bits as u32) << 16) * scale;
                     }
                 }
+                probe(trace, "embed", &x);
             } else if let Some(layer) = step.strip_prefix("blk.").and_then(|s| s.parse::<usize>().ok()) {
                 if let Err(e) = self.run_layer(chunk, layer, pos, cache, &mut x, &mut q, &mut k, &mut v, &mut attn_out, &mut proj, &mut gate, &mut up, &mut scores) {
                     error = Some(e);
                 }
+                probe(trace, &format!("blk.{layer}"), &x);
                 // Norm now so the output step, which arrives later, can use it.
                 let on = self.resident("output_norm.weight");
                 h_final = x.clone();
@@ -470,6 +503,7 @@ impl Model {
                         });
                     }
                 });
+                probe(trace, "logits", &logits);
                 want_logits = true;
             }
             t0.elapsed()

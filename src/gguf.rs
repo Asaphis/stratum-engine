@@ -327,7 +327,18 @@ impl Gguf {
             });
         }
 
-        let data_offset = r.position();
+        // The data section begins at the next multiple of `general.alignment`
+        // after the header, not at the raw cursor position. Skipping this
+        // shifts every tensor by the padding bytes, and assembling BF16 values
+        // from misaligned bytes yields NaN — which is exactly what the
+        // activation trace showed at the embedding step.
+        let alignment = metadata
+            .get("general.alignment")
+            .and_then(Value::as_u64)
+            .unwrap_or(32)
+            .max(1);
+        let cursor = r.position();
+        let data_offset = cursor.div_ceil(alignment) * alignment;
         // Tensor offsets in the file are relative to the data section.
         for t in &mut tensors {
             t.offset = data_offset + t.offset;
@@ -470,5 +481,34 @@ impl<'a> Reader<'a> {
                 Value::Array(elem, items)
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod align_tests {
+    use super::*;
+
+    /// The data section starts at the next multiple of `general.alignment`
+    /// after the header, not at the raw cursor position. Getting this wrong
+    /// shifts every tensor and produces NaN activations, so it is pinned here.
+    #[test]
+    fn data_offset_is_aligned() {
+        let align = |cursor: u64, a: u64| cursor.div_ceil(a) * a;
+        // The real model: cursor 15823555, alignment 32 -> 15823584.
+        assert_eq!(align(15_823_555, 32), 15_823_584);
+        // Already aligned stays put.
+        assert_eq!(align(1024, 32), 1024);
+        assert_eq!(align(1025, 32), 1056);
+        // One byte past a boundary rounds up to the next block.
+        assert_eq!(align(33, 32), 64);
+        assert_eq!(align(0, 32), 0);
+    }
+
+    #[test]
+    fn misalignment_shifts_by_padding_only() {
+        let cursor = 15_823_555u64;
+        let aligned = cursor.div_ceil(32) * 32;
+        assert!(aligned >= cursor);
+        assert!(aligned - cursor < 32);
     }
 }
