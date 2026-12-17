@@ -9,7 +9,7 @@ use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::os::unix::io::AsRawFd;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// Alignment required by `O_DIRECT` on every filesystem we target.
 pub const ALIGN: usize = 4096;
@@ -44,7 +44,7 @@ impl DirectFile {
     /// `buf` must be aligned to [`ALIGN`] and `offset` must be a multiple of
     /// [`ALIGN`]; `read_at` rounds the request out to the device block size
     /// and copies the tail, so callers may pass unaligned lengths.
-    pub fn read_at(&self, mut offset: u64, mut out: &mut [u8]) -> io::Result<()> {
+    pub fn read_at(&self, offset: u64, out: &mut [u8]) -> io::Result<()> {
         if out.is_empty() {
             return Ok(());
         }
@@ -143,6 +143,7 @@ unsafe impl Sync for AlignedBuf {}
 mod tests {
     use super::*;
     use std::io::Write;
+    use std::path::PathBuf;
 
     /// Fixture directory. Tests must not rely on `/tmp`: container images
     /// sometimes sweep it mid-run, which shows up as a file that exists at
