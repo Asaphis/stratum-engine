@@ -67,6 +67,75 @@ pub fn decode(src: &[u8], dtype: crate::gguf::TensorType, dst: &mut [f32]) {
     }
 }
 
+/// Matvec against weights stored as little-endian BF16, without materialising
+/// them as `f32`.
+///
+/// Decoding a whole matrix first costs four times its size in scratch memory
+/// and a full extra pass over the data. On a 15360x3840 tensor that is 236 MB
+/// of temporary allocation per layer, forty-eight times per token. Fusing the
+/// conversion into the multiply keeps the working set to the row being read.
+pub fn matvec_bf16(w: &[u8], x: &[f32], out: &mut [f32], n_in: usize) {
+    matvec_bf16_mt(w, x, out, n_in, 1)
+}
+
+/// Threaded variant. Rows are independent, so this scales linearly with
+/// cores — the single largest compute win available without a GPU.
+pub fn matvec_bf16_mt(w: &[u8], x: &[f32], out: &mut [f32], n_in: usize, threads: usize) {
+    let threads = threads.max(1);
+    if threads == 1 || out.len() < 64 {
+        for (j, o) in out.iter_mut().enumerate() {
+            let base = j * n_in * 2;
+            if base + n_in * 2 > w.len() {
+                break;
+            }
+            *o = dot_bf16(&w[base..base + n_in * 2], x);
+        }
+        return;
+    }
+
+    let rows = out.len();
+    let per = rows.div_ceil(threads);
+    let row_bytes = n_in * 2;
+
+    std::thread::scope(|scope| {
+        for (t, slot) in out.chunks_mut(per).enumerate() {
+            let start_row = t * per;
+            let w = &w[start_row * row_bytes..];
+            scope.spawn(move || {
+                for (j, o) in slot.iter_mut().enumerate() {
+                    let base = j * row_bytes;
+                    if base + row_bytes > w.len() {
+                        break;
+                    }
+                    *o = dot_bf16(&w[base..base + row_bytes], x);
+                }
+            });
+        }
+    });
+}
+
+/// Dot product of a BF16 row with an `f32` vector, converted on the fly.
+#[inline]
+pub fn dot_bf16(a: &[u8], b: &[f32]) -> f32 {
+    let n = (a.len() / 2).min(b.len());
+    let mut acc = [0f32; 8];
+    let chunks = n / 8;
+    for c in 0..chunks {
+        let base = c * 8;
+        let byte = base * 2;
+        for k in 0..8 {
+            let bits = u16::from_le_bytes([a[byte + k * 2], a[byte + k * 2 + 1]]);
+            acc[k] += f32::from_bits((bits as u32) << 16) * b[base + k];
+        }
+    }
+    let mut sum = acc.iter().sum::<f32>();
+    for i in chunks * 8..n {
+        let bits = u16::from_le_bytes([a[i * 2], a[i * 2 + 1]]);
+        sum += f32::from_bits((bits as u32) << 16) * b[i];
+    }
+    sum
+}
+
 /// `out[j] = sum_i w[j * n_in + i] * x[i]` for every output row `j`.
 ///
 /// `w` is row-major with `n_in` contiguous values per row, matching the GGUF
@@ -193,6 +262,42 @@ mod tests {
         let b: Vec<f32> = (0..37).map(|i| 1.0 + i as f32 * 0.25).collect();
         let naive: f32 = a.iter().zip(b.iter()).map(|(x, y)| x * y).sum();
         assert!((dot(&a, &b) - naive).abs() < 1e-3);
+    }
+
+    #[test]
+    fn bf16_matvec_matches_decoded_matvec() {
+        // 2 rows of 3 inputs, in bf16.
+        let vals = [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0];
+        let mut bytes = Vec::new();
+        for v in vals {
+            let bits = (v.to_bits() >> 16) as u16;
+            bytes.extend_from_slice(&bits.to_le_bytes());
+        }
+        let x = [1.0f32, 1.0, 1.0];
+
+        let mut fused = [0f32; 2];
+        matvec_bf16(&bytes, &x, &mut fused, 3);
+        assert_eq!(fused[0], 6.0);
+        assert_eq!(fused[1], 15.0);
+
+        let mut decoded = [0f32; 2];
+        matvec(&vals, &x, &mut decoded, 3);
+        assert_eq!(fused, decoded);
+    }
+
+    #[test]
+    fn bf16_dot_matches_decoded_dot() {
+        let vals: Vec<f32> = (0..37).map(|i| i as f32 * 0.5).collect();
+        let mut bytes = Vec::new();
+        for v in &vals {
+            bytes.extend_from_slice(&((v.to_bits() >> 16) as u16).to_le_bytes());
+        }
+        let b: Vec<f32> = (0..37).map(|i| 1.0 + i as f32 * 0.25).collect();
+        let mut decoded_vals = vec![0f32; vals.len()];
+        bf16_to_f32(&bytes, &mut decoded_vals);
+        let expected = dot(&decoded_vals, &b);
+        let got = dot_bf16(&bytes, &b);
+        assert!((got - expected).abs() < 1e-3);
     }
 
     #[test]

@@ -9,7 +9,10 @@ mod bench;
 mod gguf;
 mod io;
 mod math;
+mod model;
 mod pipeline;
+mod tier;
+mod tokenizer;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -30,10 +33,15 @@ COMMANDS:
     meta     Dump GGUF metadata keys and the layer-0 tensor shapes.
     layers   Show per-layer tensor layout, KV heads and attention pattern.
     stream   Stream every layer with a prefetching reader and report overlap.
+    generate Run the forward pass and generate tokens from a prompt.
+    tiers    Show how a RAM budget splits the model into pinned and streamed
+             weights, and the resulting cost per token. Plans only.
 
 OPTIONS:
     --bytes <n>   Bytes to read in the sequential pass (default 2147483648)
     --block <n>   Read size in bytes, rounded to 4096 (default 8388608)
+    --ram <n>     Bytes of weights to pin in RAM (default 0, stream all)
+    --budget <n>  RAM budget in GiB for `tiers` (default 12)
 ";
 
 fn main() -> ExitCode {
@@ -50,6 +58,8 @@ fn main() -> ExitCode {
         "meta" => cmd_meta(&args[1..]),
         "layers" => cmd_layers(&args[1..]),
         "stream" => cmd_stream(&args[1..]),
+        "generate" => cmd_generate(&args[1..]),
+        "tiers" => cmd_tiers(&args[1..]),
         other => {
             eprintln!("unknown command: {other}\n\n{USAGE}");
             ExitCode::from(2)
@@ -107,6 +117,165 @@ fn cmd_bench(args: &[String]) -> ExitCode {
 
 /// Stream every layer once with a prefetching reader and report overlap.
 /// This is the measurement that tells us whether the architecture holds.
+fn cmd_generate(args: &[String]) -> ExitCode {
+    let Some(path) = args.first() else { eprintln!("generate needs a model path"); return ExitCode::from(2); };
+    let path = PathBuf::from(path);
+    let n_ctx = flag(args, "--ctx", 512) as usize;
+    let max_tokens = flag(args, "--tokens", 16) as usize;
+    let depth = flag(args, "--depth", 2) as usize;
+    let prompt = args.windows(2).find(|w| w[0] == "--prompt").map(|w| w[1].clone()).unwrap_or_else(|| "Hello".into());
+
+    println!("stratum generate");
+    let tok = match tokenizer::Tokenizer::from_gguf(&path) {
+        Ok(t) => t, Err(e) => { eprintln!("tokenizer: {e}"); return ExitCode::FAILURE; }
+    };
+    // --ram is a byte budget for the resident tier; 0 means stream everything.
+    let ram_budget = flag(args, "--ram", 0);
+    let m = match model::Model::open_with_ram(&path, n_ctx, depth, ram_budget) {
+        Ok(m) => m, Err(e) => { eprintln!("model: {e}"); return ExitCode::FAILURE; }
+    };
+    let a = m.arch().clone();
+    let mut cache = model::KvCache::new(&a, n_ctx);
+    println!("  kv cache  {:.1} MiB for {} tokens", cache.bytes() as f64 / 1048576.0, n_ctx);
+    println!("  prompt    {prompt:?}");
+    println!();
+
+    let ids = tok.encode(&prompt);
+    println!("  prompt ids {ids:?}");
+    let mut pos = 0usize;
+    let mut out_ids: Vec<usize> = Vec::new();
+
+    // Prefill and decode are timed separately. They are not comparable:
+    // prefill spreads one weight read across every prompt token, decode pays
+    // a full read for each token. Averaging them hides which one is slow.
+    let mut prefill = model::PassStats::default();
+    let mut decode = model::PassStats::default();
+    let eos = tok.eos();
+
+    let t_all = std::time::Instant::now();
+
+    // Prefill: feed the whole prompt, keep the logits from the last position.
+    let mut last_logits: Vec<f32> = Vec::new();
+    for &id in &ids {
+        let (logits, st) = match m.forward(id, pos, &mut cache) {
+            Ok(v) => v,
+            Err(e) => { eprintln!("forward failed: {e}"); return ExitCode::FAILURE; }
+        };
+        accumulate(&mut prefill, &st);
+        pos += 1;
+        last_logits = logits;
+    }
+    let prefill_secs = t_all.elapsed().as_secs_f64();
+    println!("  prefill   {} tokens in {:.2}s", ids.len(), prefill_secs);
+    println!();
+
+    // Decode: one forward pass per generated token.
+    let mut stop_reason = "token limit";
+    for _ in 0..max_tokens {
+        if let Some(cap) = a.logit_softcap {
+            for l in last_logits.iter_mut() { *l = math::softcap(*l, cap); }
+        }
+        let next = math::softmax(&mut last_logits, 0.8);
+
+        if Some(next) == eos {
+            stop_reason = "end of sequence";
+            break;
+        }
+        out_ids.push(next);
+        print!("{}", tok.decode(&[next]));
+        use std::io::Write;
+        let _ = std::io::stdout().flush();
+
+        if out_ids.len() >= max_tokens { break; }
+
+        let (logits, st) = match m.forward(next, pos, &mut cache) {
+            Ok(v) => v,
+            Err(e) => { eprintln!("forward failed: {e}"); return ExitCode::FAILURE; }
+        };
+        accumulate(&mut decode, &st);
+        pos += 1;
+        last_logits = logits;
+    }
+
+    println!();
+    println!();
+    println!("--- generation result ---");
+    println!("  token ids     {out_ids:?}");
+    println!("  decoded text  {:?}", tok.decode(&out_ids));
+    println!("  stopped       {stop_reason}");
+    println!();
+    report("prefill", &prefill, ids.len());
+    report("decode", &decode, out_ids.len());
+    println!("  total wall    {:.2}s", t_all.elapsed().as_secs_f64());
+    println!("-------------------------");
+    ExitCode::SUCCESS
+}
+
+/// Add one forward pass into a running total.
+fn accumulate(total: &mut model::PassStats, st: &model::PassStats) {
+    total.bytes_read += st.bytes_read;
+    total.read_time += st.read_time;
+    total.wait_time += st.wait_time;
+    total.compute_time += st.compute_time;
+    total.wall += st.wall;
+}
+
+/// Print the I/O and compute breakdown for a phase.
+///
+/// The ratio that matters is wait versus wall: `wait` is time the CPU spent
+/// blocked on storage, so a low wait share means prefetch is hiding the disk.
+fn report(label: &str, st: &model::PassStats, tokens: usize) {
+    if tokens == 0 || st.wall.is_zero() {
+        println!("  {label:<12} no passes");
+        return;
+    }
+    let wall = st.wall.as_secs_f64();
+    let wait = st.wait_time.as_secs_f64();
+    let compute = st.compute_time.as_secs_f64();
+    println!("  {label:<12} {tokens} tokens, {wall:.2}s wall, {:.3} tok/s", tokens as f64 / wall);
+    println!("  {:<12} {:.2} GiB read, {:.0} MB/s", "", st.bytes_read as f64 / 1073741824.0, st.mbps());
+    println!("  {:<12} compute {:.2}s ({:.0}%)   waiting on disk {:.2}s ({:.0}%)",
+        "", compute, 100.0 * compute / wall, wait, 100.0 * wait / wall);
+}
+
+/// Show how a RAM budget splits the model between resident and streamed
+/// weights, and what that costs per token. Planning only: nothing is loaded.
+fn cmd_tiers(args: &[String]) -> ExitCode {
+    let Some(path) = args.first() else {
+        eprintln!("tiers needs a model path");
+        return ExitCode::from(2);
+    };
+    let g = match gguf::Gguf::open(&PathBuf::from(path)) {
+        Ok(g) => g,
+        Err(e) => { eprintln!("cannot open {path}: {e}"); return ExitCode::FAILURE; }
+    };
+    let budget_gib = flag(args, "--budget", 12);
+
+    println!("stratum tiers");
+    println!("  file          {path}");
+    println!("  weights       {:.2} GiB in {} tensors",
+        g.tensors.iter().map(|t| t.n_bytes).sum::<u64>() as f64 / 1073741824.0,
+        g.tensors.len());
+    println!();
+
+    for gib in [0u64, 4, 8, 12, 16] {
+        if gib > budget_gib {
+            break;
+        }
+        let budget = gib * 1024 * 1024 * 1024;
+        let (_, split) = tier::plan(&g, budget);
+        let stream = split.stream_per_pass();
+        println!("  budget {:>2} GiB   pinned {:>6.2} GiB   stream {:>6.2} GiB/pass   ~{:>5.1} s/token at 740 MB/s",
+            gib,
+            split.ram_bytes as f64 / 1073741824.0,
+            stream as f64 / 1073741824.0,
+            stream as f64 / 740_000_000.0);
+    }
+    println!();
+    println!("  Bytes per token are a lower bound on time: compute adds to it.");
+    ExitCode::SUCCESS
+}
+
 fn cmd_stream(args: &[String]) -> ExitCode {
     let Some(path) = args.first() else { eprintln!("stream needs a path"); return ExitCode::from(2); };
     let path = PathBuf::from(path);

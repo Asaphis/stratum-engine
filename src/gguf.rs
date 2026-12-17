@@ -251,6 +251,30 @@ pub struct Gguf {
 }
 
 impl Gguf {
+    /// A header-only model for unit tests. `layers` becomes the block count.
+    #[cfg(test)]
+    pub fn for_test(tensors: Vec<TensorInfo>, layers: u64) -> Self {
+        let mut by_name = HashMap::new();
+        for (i, t) in tensors.iter().enumerate() {
+            by_name.insert(t.name.clone(), i);
+        }
+        let mut metadata = HashMap::new();
+        metadata.insert(
+            "general.architecture".into(),
+            Value::String("gemma4".into()),
+        );
+        metadata.insert("gemma4.block_count".into(), Value::U64(layers));
+        Self {
+            file: File::open("/dev/null").unwrap(),
+            version: 3,
+            tensor_count: tensors.len() as u64,
+            metadata,
+            tensors,
+            by_name,
+            data_offset: 0,
+        }
+    }
+
     /// Parse the header, metadata and tensor table. No tensor data is read.
     pub fn open(path: &Path) -> io::Result<Self> {
         let mut f = File::open(path)?;

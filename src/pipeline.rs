@@ -10,6 +10,7 @@
 //!   * **time the compute thread spent waiting on I/O** — ideally near zero.
 
 use crate::gguf::{Gguf, TensorInfo};
+use crate::tier::RamTier;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, SyncSender};
@@ -28,19 +29,30 @@ pub struct Step {
 /// A unit of work handed to the compute thread.
 pub struct Chunk {
     pub step: Step,
-    /// Raw tensor bytes, laid out back to back in `order`.
+    /// Raw bytes of the disk-tier tensors, laid out back to back.
     pub data: Vec<u8>,
-    /// Byte offset of each tensor within `data`.
+    /// Byte offset of each disk-tier tensor within `data`.
     pub offsets: Vec<usize>,
+    /// For each tensor in the step: `Some(off)` if it streamed, `None` if it
+    /// is served from the RAM tier.
+    pub slots: Vec<Option<usize>>,
+    /// Weights resident in RAM, shared across every chunk.
+    pub ram: Option<Arc<RamTier>>,
     /// How long the reader spent fetching this chunk.
     pub read_time: Duration,
 }
 
 impl Chunk {
-    /// Raw bytes of the i-th tensor in this step.
+    /// Raw bytes of the i-th tensor in this step, from whichever tier holds it.
     pub fn tensor(&self, i: usize, len: usize) -> &[u8] {
-        let start = self.offsets[i];
-        &self.data[start..start + len]
+        match self.slots[i] {
+            Some(off) => &self.data[off..off + len],
+            None => self
+                .ram
+                .as_ref()
+                .and_then(|r| r.get(self.step.tensors[i], len))
+                .expect("tensor is neither in the chunk nor in the RAM tier"),
+        }
     }
 }
 
@@ -162,17 +174,38 @@ pub struct Pipeline {
     /// Tensors resolved once, shared with the reader thread.
     infos: Arc<Vec<TensorInfo>>,
     depth: usize,
+    /// Per tensor: `true` if it lives in RAM and must not be streamed.
+    pinned: Arc<Vec<bool>>,
+    ram: Option<Arc<RamTier>>,
 }
 
 impl Pipeline {
     pub fn new(path: &Path, steps: Vec<Step>, depth: usize) -> io::Result<Self> {
+        Self::with_tiers(path, steps, depth, None)
+    }
+
+    /// Build a pipeline whose RAM tier already holds `ram`.
+    pub fn with_tiers(
+        path: &Path,
+        steps: Vec<Step>,
+        depth: usize,
+        ram: Option<Arc<RamTier>>,
+    ) -> io::Result<Self> {
         let g = Gguf::open(path)?;
         let infos = Arc::new(g.tensors.clone());
+        let mut pinned = vec![false; infos.len()];
+        if let Some(r) = &ram {
+            for (i, p) in pinned.iter_mut().enumerate() {
+                *p = r.get(i, 0).is_some();
+            }
+        }
         Ok(Self {
             path: path.to_path_buf(),
             steps,
             infos,
             depth: depth.max(1),
+            pinned: Arc::new(pinned),
+            ram,
         })
     }
 
@@ -182,10 +215,10 @@ impl Pipeline {
 
     /// Stream every step once, in order, with a background reader.
     ///
-    /// `compute` receives each chunk and returns how long it worked on it. Its
-    /// duration is recorded as compute time; time spent waiting for a chunk is
-    /// recorded separately, which is the number that shows whether overlap
-    /// actually happened.
+    /// Tensors held in the RAM tier are skipped by the reader, so they cost no
+    /// I/O at all. `compute` receives each chunk and returns how long it worked
+    /// on it; time spent waiting for a chunk is recorded separately, which is
+    /// the number that shows whether overlap actually happened.
     pub fn run<F>(&self, mut compute: F) -> io::Result<Stats>
     where
         F: FnMut(&Chunk) -> Duration,
@@ -195,6 +228,8 @@ impl Pipeline {
         let path = self.path.clone();
         let steps = self.steps.clone();
         let infos = Arc::clone(&self.infos);
+        let pinned = Arc::clone(&self.pinned);
+        let ram = self.ram.clone();
 
         let reader: JoinHandle<()> = thread::spawn(move || {
             let mut g = match Gguf::open(&path) {
@@ -206,21 +241,37 @@ impl Pipeline {
             };
             for step in steps {
                 let t0 = Instant::now();
-                let total: usize = step.tensors.iter().map(|i| infos[*i].n_bytes as usize).sum();
+                // Only the disk-tier tensors are fetched.
+                let disk: Vec<usize> = step
+                    .tensors
+                    .iter()
+                    .copied()
+                    .filter(|i| !pinned[*i])
+                    .collect();
+                let total: usize = disk.iter().map(|i| infos[*i].n_bytes as usize).sum();
                 let mut data = vec![0u8; total];
-                let mut offsets = Vec::with_capacity(step.tensors.len());
                 let mut at = 0usize;
+                let mut offsets = vec![0usize; step.tensors.len()];
                 let mut failed = None;
-                for &ti in &step.tensors {
+                for &ti in &disk {
                     let info = &infos[ti];
                     let n = info.n_bytes as usize;
-                    offsets.push(at);
+                    // Map the file position back to its slot in the step.
+                    if let Some(pos) = step.tensors.iter().position(|x| *x == ti) {
+                        offsets[pos] = at;
+                    }
                     if let Err(e) = g.read_tensor(info, &mut data[at..at + n]) {
                         failed = Some(e);
                         break;
                     }
                     at += n;
                 }
+                let slots: Vec<Option<usize>> = step
+                    .tensors
+                    .iter()
+                    .enumerate()
+                    .map(|(pos, ti)| if pinned[*ti] { None } else { Some(offsets[pos]) })
+                    .collect();
                 let read_time = t0.elapsed();
                 let msg = match failed {
                     Some(e) => Err(e),
@@ -228,6 +279,8 @@ impl Pipeline {
                         step: step.clone(),
                         data,
                         offsets,
+                        slots,
+                        ram: ram.clone(),
                         read_time,
                     }),
                 };
@@ -262,9 +315,19 @@ impl Pipeline {
         Ok(stats)
     }
 
-    /// Bytes one full pass over every step reads. This is a dense token's cost.
+    /// Bytes one full pass over every step reads from disk. With a RAM tier
+    /// this is less than the model size: the pinned tensors cost nothing.
     pub fn bytes_per_pass(&self) -> u64 {
-        self.steps.iter().map(|s| s.bytes).sum()
+        self.steps
+            .iter()
+            .map(|s| {
+                s.tensors
+                    .iter()
+                    .filter(|i| !self.pinned[**i])
+                    .map(|i| self.infos[*i].n_bytes)
+                    .sum::<u64>()
+            })
+            .sum()
     }
 }
 
