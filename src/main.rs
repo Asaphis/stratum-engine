@@ -13,9 +13,12 @@ mod buffer_pool;
 mod gguf;
 mod io;
 mod math;
+mod json;
 mod model;
 #[allow(dead_code)]
 mod planner;
+mod scheduler;
+mod server;
 mod pipeline;
 #[allow(dead_code)]
 mod executor;
@@ -48,6 +51,10 @@ COMMANDS:
              leased buffers, ranged weight reads) on a llama-family GGUF.
     perf     Run `infer` and report the memory budget plus measured storage
              and compute time, bytes per token, and decode speed.
+    chat     Interactive chat over the scheduler; /quit exits, /reset
+             clears the conversation.
+    serve    OpenAI-compatible HTTP API on the same scheduler:
+             POST /v1/chat/completions, GET /v1/models, GET /stats.
     tiers    Show how a RAM budget splits the model into pinned and streamed
              weights, and the resulting cost per token. Plans only.
 
@@ -57,6 +64,8 @@ OPTIONS:
     --ram <n>     Bytes of weights to pin in RAM (default 0, stream all)
     --budget <n>  RAM budget in GiB for `tiers` (default 12)
     --prompt <s>  Text to send to `generate`/`infer` (default: Hello)
+    --tokens <n>  Reply token budget for `infer`/`perf`/`chat`/`serve`
+    --port <n>    Port for `serve` (default 8080, loopback only)
     --raw         `generate`: skip the chat template, encode the text as-is
 ";
 
@@ -77,6 +86,8 @@ fn main() -> ExitCode {
         "generate" => cmd_generate(&args[1..]),
         "infer" => cmd_infer(&args[1..]),
         "perf" => cmd_perf(&args[1..]),
+        "chat" => cmd_chat(&args[1..]),
+        "serve" => cmd_serve(&args[1..]),
         "tiers" => cmd_tiers(&args[1..]),
         other => {
             eprintln!("unknown command: {other}\n\n{USAGE}");
@@ -135,6 +146,122 @@ fn cmd_bench(args: &[String]) -> ExitCode {
 
 /// Stream every layer once with a prefetching reader and report overlap.
 /// This is the measurement that tells us whether the architecture holds.
+fn cmd_chat(args: &[String]) -> ExitCode {
+    let Some(path) = args.first() else {
+        eprintln!("chat needs a model path\n\n{USAGE}");
+        return ExitCode::from(2);
+    };
+    let max_tokens = flag(args, "--tokens", 64) as usize;
+    let rt = match architectures::llama::LlamaRuntime::open(&PathBuf::from(path)) {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("model: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let sched = match scheduler::Scheduler::start(rt, 16) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("scheduler: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    println!("stratum chat — type a message; /reset clears, /quit exits");
+    let mut history: Vec<(String, String)> = Vec::new();
+    let stdin = std::io::stdin();
+    loop {
+        print!("you> ");
+        use std::io::Write;
+        let _ = std::io::stdout().flush();
+        let mut line = String::new();
+        if stdin.read_line(&mut line).unwrap_or(0) == 0 {
+            break;
+        }
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        match line {
+            "/quit" | "/exit" => break,
+            "/reset" => {
+                history.clear();
+                println!("(conversation cleared)");
+                continue;
+            }
+            _ => {}
+        }
+        history.push(("user".into(), line.to_string()));
+        let prompt = history
+            .iter()
+            .map(|(r, c)| format!("{r}: {c}"))
+            .chain(["assistant:".into()])
+            .collect::<Vec<_>>()
+            .join("\n");
+        let req = scheduler::Request {
+            prompt,
+            max_tokens,
+            cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+        let rx = match sched.submit(req) {
+            Ok(rx) => rx,
+            Err(e) => {
+                eprintln!("submit: {e}");
+                continue;
+            }
+        };
+        match rx.recv() {
+            Ok(Ok(reply)) => {
+                println!("stratum> {}", reply.text);
+                history.push(("assistant".into(), reply.text));
+            }
+            Ok(Err(e)) => eprintln!("generation failed: {e}"),
+            Err(_) => eprintln!("scheduler dropped the request"),
+        }
+    }
+    sched.shutdown();
+    ExitCode::SUCCESS
+}
+
+fn cmd_serve(args: &[String]) -> ExitCode {
+    let Some(path) = args.first() else {
+        eprintln!("serve needs a model path\n\n{USAGE}");
+        return ExitCode::from(2);
+    };
+    let port = flag(args, "--port", 8080);
+    let max_tokens = flag(args, "--tokens", 32) as usize;
+    let path = PathBuf::from(path);
+    let rt = match architectures::llama::LlamaRuntime::open(&path) {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("model: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let model_id = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string());
+    let sched = match scheduler::Scheduler::start(rt, 64) {
+        Ok(s) => std::sync::Arc::new(s),
+        Err(e) => {
+            eprintln!("scheduler: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let listener = match std::net::TcpListener::bind(("127.0.0.1", port as u16)) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("bind 127.0.0.1:{port}: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    println!("stratum serve: model {model_id}, reply budget {max_tokens} tokens");
+    println!("  POST http://127.0.0.1:{port}/v1/chat/completions");
+    println!("  GET  http://127.0.0.1:{port}/v1/models");
+    println!("  GET  http://127.0.0.1:{port}/stats");
+    server::Server::new(sched, model_id).serve(listener)
+}
+
 fn cmd_perf(args: &[String]) -> ExitCode {
     let Some(path) = args.first() else {
         eprintln!("perf needs a model path\n\n{USAGE}");

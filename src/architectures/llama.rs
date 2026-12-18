@@ -191,6 +191,16 @@ impl LlamaRuntime {
         })
     }
 
+    /// How many tokens a prompt encodes to, counting the BOS the generate
+    /// path prepends.
+    pub fn prompt_tokens(&self, prompt: &str) -> usize {
+        let mut n = self.tokenizer.encode(prompt).len();
+        if self.tokenizer.bos().is_some() {
+            n += 1;
+        }
+        n
+    }
+
     /// The context the KV cache was sized for.
     pub fn kv_context(&self) -> usize {
         self.kv_context
@@ -404,6 +414,18 @@ impl LlamaRuntime {
         prompt: &[usize],
         max_tokens: usize,
     ) -> Result<Vec<usize>, InferenceError> {
+        self.generate_ids_checked(prompt, max_tokens, &|| false)
+    }
+
+    /// Greedy generation with a cancellation check called before every
+    /// generated token; when `stop` returns true the tokens produced so far
+    /// are returned and the request ends cleanly.
+    pub fn generate_ids_checked(
+        &mut self,
+        prompt: &[usize],
+        max_tokens: usize,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Vec<usize>, InferenceError> {
         let mut out = Vec::new();
         let mut logits: Option<Vec<f32>> = None;
         let t_prefill = std::time::Instant::now();
@@ -415,6 +437,9 @@ impl LlamaRuntime {
         let eos = self.tokenizer.eos();
         let t_decode = std::time::Instant::now();
         for _ in 0..max_tokens {
+            if stop() {
+                break;
+            }
             let current = logits.as_deref().ok_or_else(|| {
                 InferenceError::Unsupported("empty prompt: nothing to condition on".into())
             })?;
@@ -448,7 +473,7 @@ impl LlamaRuntime {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::collections::HashMap;
     use std::fs::File;
@@ -496,7 +521,7 @@ mod tests {
         t
     }
 
-    fn write_llama_gguf(path: &std::path::Path) -> HashMap<String, Vec<f32>> {
+    pub(crate) fn write_llama_gguf(path: &std::path::Path) -> HashMap<String, Vec<f32>> {
         let tensors = tensor_set();
         let mut by_name: HashMap<String, Vec<f32>> = tensors
             .iter()
@@ -745,14 +770,14 @@ mod tests {
         logits
     }
 
-    fn open_synthetic(tag: &str) -> (std::path::PathBuf, LlamaRuntime, HashMap<String, Vec<f32>>) {
+    pub(crate) fn open_synthetic(tag: &str) -> (std::path::PathBuf, LlamaRuntime, HashMap<String, Vec<f32>>) {
         let p = temp_path(tag);
         let w = write_llama_gguf(&p);
         let rt = LlamaRuntime::open(&p).unwrap();
         (p, rt, w)
     }
 
-    fn temp_path(tag: &str) -> std::path::PathBuf {
+    pub(crate) fn temp_path(tag: &str) -> std::path::PathBuf {
         let dir = std::env::var_os("STRATUM_TEST_DIR")
             .map(std::path::PathBuf::from)
             .or_else(|| {
