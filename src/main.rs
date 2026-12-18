@@ -6,6 +6,8 @@
 //! compute and I/O overlapped so neither waits.
 
 mod bench;
+#[allow(dead_code)]
+mod buffer_pool;
 mod gguf;
 mod io;
 mod math;
