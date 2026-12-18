@@ -118,6 +118,41 @@ impl From<io::Error> for InferenceError {
     }
 }
 
+/// Decode a stored vector of `n` values into f32. Norms and embeddings are
+/// small, so this whole-tensor decode is outside the tiled matvec path; the
+/// same dtypes the planner supports are accepted here.
+fn decode_values(
+    bytes: &[u8],
+    dtype: crate::gguf::TensorType,
+    n: usize,
+    name: &str,
+) -> Result<Vec<f32>, InferenceError> {
+    use crate::gguf::TensorType;
+    let mut out = vec![0f32; n];
+    match dtype {
+        TensorType::F32 => {
+            if bytes.len() < n * 4 {
+                return Err(InferenceError::Io(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    format!("{name}: short read"),
+                )));
+            }
+            for (v, c) in out.iter_mut().zip(bytes.chunks_exact(4)) {
+                *v = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+            }
+        }
+        TensorType::F16 => math::f16_to_f32(bytes, &mut out),
+        TensorType::BF16 => math::bf16_to_f32(bytes, &mut out),
+        other => {
+            return Err(InferenceError::Unsupported(format!(
+                "{name} is stored as {}, which the runtime cannot read yet",
+                other.name()
+            )))
+        }
+    }
+    Ok(out)
+}
+
 #[inline]
 fn silu(x: f32) -> f32 {
     x / (1.0 + (-x).exp())
@@ -250,20 +285,13 @@ impl LlamaRuntime {
             .model
             .tensor_info(name)
             .ok_or_else(|| AdapterError::UnknownTensor(name.to_string()))?;
-        if meta.dtype != crate::gguf::TensorType::F32 {
-            return Err(InferenceError::Unsupported(format!(
-                "{name} is not stored as F32"
-            )));
-        }
+        let n = meta.dims.iter().product::<u64>() as usize;
         let mut bytes = vec![0u8; meta.n_bytes as usize];
         self.model
             .source()
             .read_exact_at(meta.offset, &mut bytes)
             .map_err(SliceError::Storage)?;
-        Ok(bytes
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-            .collect())
+        decode_values(&bytes, meta.dtype, n, name)
     }
 
     fn embedding(&self, token: usize) -> Result<Vec<f32>, InferenceError> {
@@ -271,27 +299,21 @@ impl LlamaRuntime {
             .model
             .tensor_info("token_embd.weight")
             .ok_or_else(|| AdapterError::UnknownTensor("token_embd.weight".into()))?;
-        if meta.dtype != crate::gguf::TensorType::F32 {
-            return Err(InferenceError::Unsupported(
-                "token_embd.weight is not stored as F32".into(),
-            ));
-        }
         let n_embd = self.cfg.n_embd;
         if token >= meta.dims[1] as usize {
             return Err(InferenceError::Unsupported(format!(
                 "token id {token} outside the embedding table"
             )));
         }
-        let row_bytes = (n_embd * 4) as u64;
-        let mut bytes = vec![0u8; n_embd * 4];
+        // F16/BF16 rows are 2 bytes per value, so the row offset depends on
+        // the stored type, not on the f32 working size.
+        let row_bytes = meta.dtype.bytes_for(n_embd as u64);
+        let mut bytes = vec![0u8; row_bytes as usize];
         self.model
             .source()
             .read_exact_at(meta.offset + token as u64 * row_bytes, &mut bytes)
             .map_err(SliceError::Storage)?;
-        Ok(bytes
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-            .collect())
+        decode_values(&bytes, meta.dtype, n_embd, "token_embd.weight")
     }
 
     /// One decode step: token and position in, logits out.
