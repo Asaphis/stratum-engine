@@ -41,9 +41,11 @@ impl DirectFile {
 
     /// Read `buf.len()` bytes starting at `offset`.
     ///
-    /// `buf` must be aligned to [`ALIGN`] and `offset` must be a multiple of
-    /// [`ALIGN`]; `read_at` rounds the request out to the device block size
-    /// and copies the tail, so callers may pass unaligned lengths.
+    /// `buf` should be aligned to [`ALIGN`] when the request is otherwise
+    /// block-aligned; other callers are staged through an aligned scratch
+    /// buffer. The final block of a file whose length is not a multiple of
+    /// [`ALIGN`] is short at the device level, so reads tolerate a short
+    /// transfer there and still deliver exactly the requested bytes.
     pub fn read_at(&self, offset: u64, out: &mut [u8]) -> io::Result<()> {
         if out.is_empty() {
             return Ok(());
@@ -55,7 +57,8 @@ impl DirectFile {
             ));
         }
 
-        // Round the start down and the end up to block boundaries.
+        // Round the start down and the end up to block boundaries, but never
+        // past the end of the file.
         let start = offset & !(ALIGN as u64 - 1);
         let end = (offset + out.len() as u64)
             .min(self.len)
@@ -63,18 +66,44 @@ impl DirectFile {
             * ALIGN as u64;
         let span = (end - start) as usize;
 
-        if start == offset && span == out.len() {
-            // Already block aligned: read straight into the caller's buffer.
-            return self.file.read_exact_at(out, offset);
+        let out_aligned = (out.as_ptr() as usize) % ALIGN == 0;
+        if start == offset && span == out.len() && out_aligned {
+            let got = self.read_up_to(out, offset)?;
+            if got < out.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "short read inside the requested range",
+                ));
+            }
+            return Ok(());
         }
 
         // Unaligned: stage through an aligned scratch buffer.
         let mut scratch = AlignedBuf::new(span)?;
-        self.file.read_exact_at(scratch.as_mut_slice(), start)?;
+        let got = self.read_up_to(&mut scratch.as_mut_slice()[..span], start)?;
         let skip = (offset - start) as usize;
-        let n = out.len().min(span - skip);
-        out[..n].copy_from_slice(&scratch.as_slice()[skip..skip + n]);
+        if got.saturating_sub(skip) < out.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "short read inside the requested range",
+            ));
+        }
+        out.copy_from_slice(&scratch.as_slice()[skip..skip + out.len()]);
         Ok(())
+    }
+
+    /// Read up to `buf.len()` bytes at `offset`, tolerating the short final
+    /// transfer a device gives at end-of-file. Returns bytes actually read.
+    fn read_up_to(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+        let mut filled = 0usize;
+        while filled < buf.len() {
+            let n = self.file.read_at(&mut buf[filled..], offset + filled as u64)?;
+            if n == 0 {
+                break;
+            }
+            filled += n;
+        }
+        Ok(filled)
     }
 
     /// Hint the kernel that this range will be needed soon.
@@ -203,6 +232,22 @@ mod tests {
         let f = DirectFile::open(&p).unwrap();
         let mut out = vec![0u8; 4096];
         assert!(f.read_at(1 << 20, &mut out).is_err());
+        std::fs::remove_file(p).ok();
+    }
+
+    #[test]
+    fn tail_block_of_an_unaligned_file_reads_completely() {
+        let len = 4096 + 904;
+        let p = temp_file("tail", len);
+        let f = DirectFile::open(&p).unwrap();
+        let mut out = vec![0u8; 904];
+        f.read_at(4096, &mut out).unwrap();
+        for (i, b) in out.iter().enumerate() {
+            assert_eq!(*b, ((4096 + i) % 251) as u8);
+        }
+        let mut last = [0u8; 1];
+        f.read_at(len as u64 - 1, &mut last).unwrap();
+        assert_eq!(last[0], ((len - 1) % 251) as u8);
         std::fs::remove_file(p).ok();
     }
 }

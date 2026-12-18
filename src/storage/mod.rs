@@ -11,6 +11,8 @@
 //! a failed read half-defined: a buffer passed to `read_exact_at` is either
 //! fully written or the call returns an error.
 
+pub mod file;
+pub mod gguf;
 pub mod mock;
 
 use std::fmt;
