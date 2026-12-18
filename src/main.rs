@@ -12,6 +12,8 @@ mod gguf;
 mod io;
 mod math;
 mod model;
+#[allow(dead_code)]
+mod planner;
 mod pipeline;
 #[allow(dead_code)]
 mod storage;

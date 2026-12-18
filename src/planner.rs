@@ -1,0 +1,453 @@
+//! The operation and tile planner.
+//!
+//! The planner turns a model operation into the exact byte ranges its
+//! computation needs, cut into tiles that each fit one pool slot. It replaces
+//! "read a layer because it is a layer" with "read the ranges this
+//! computation needs": a tile is the smallest schedulable unit, chosen from
+//! the operation's real shape, never from a file's grouping.
+//!
+//! Planning is deterministic: the same metadata and budget always produce the
+//! same plan, so a local-file source and any future source execute identical
+//! work. Metadata that cannot describe a plan consistent with the slot
+//! capacity fails with a typed error — never with a hidden oversized
+//! allocation.
+
+use crate::storage::ByteRange;
+use std::fmt;
+
+/// The byte width of one weight element on storage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DType {
+    U8,
+    F32,
+    F16,
+    Bf16,
+}
+
+impl DType {
+    pub fn element_bytes(self) -> u64 {
+        match self {
+            Self::U8 => 1,
+            Self::F16 | Self::Bf16 => 2,
+            Self::F32 => 4,
+        }
+    }
+}
+
+/// Why a plan could not be produced.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PlanError {
+    /// A tensor with no elements cannot be planned.
+    EmptyTensor { tensor: String },
+    /// One weight element does not fit in a slot even alone; no tiling can
+    /// preserve the operation.
+    ElementExceedsSlot {
+        tensor: String,
+        element_bytes: u64,
+        slot_capacity: u64,
+    },
+    /// The metadata's geometry contradicts itself (zero rows or columns, or
+    /// byte math that overflows).
+    InconsistentMetadata { tensor: String, why: String },
+    /// The planned ranges would run past the end of the backing source.
+    RangePastSource {
+        tensor: String,
+        range_end: u64,
+        source_len: u64,
+    },
+}
+
+impl fmt::Display for PlanError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EmptyTensor { tensor } => write!(f, "tensor {tensor} has no elements"),
+            Self::ElementExceedsSlot {
+                tensor,
+                element_bytes,
+                slot_capacity,
+            } => write!(
+                f,
+                "tensor {tensor}: one element is {element_bytes} bytes but a slot holds {slot_capacity}"
+            ),
+            Self::InconsistentMetadata { tensor, why } => {
+                write!(f, "tensor {tensor}: inconsistent metadata: {why}")
+            }
+            Self::RangePastSource {
+                tensor,
+                range_end,
+                source_len,
+            } => write!(
+                f,
+                "tensor {tensor}: planned range ends at {range_end}, past the source length {source_len}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for PlanError {}
+
+/// The shape and location of one stored weight tensor.
+///
+/// Row-major, `ne[0]`-fastest, exactly as the GGUF table describes a tensor:
+/// `rows × cols` elements starting at `offset` in the source.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TensorMeta {
+    pub name: String,
+    pub offset: u64,
+    pub rows: u64,
+    pub cols: u64,
+    pub dtype: DType,
+}
+
+impl TensorMeta {
+    /// Bytes in one full row of the stored tensor.
+    fn row_bytes(&self) -> Result<u64, PlanError> {
+        self.cols
+            .checked_mul(self.dtype.element_bytes())
+            .ok_or_else(|| PlanError::InconsistentMetadata {
+                tensor: self.name.clone(),
+                why: "columns x element bytes overflows u64".into(),
+            })
+    }
+
+    /// Total stored bytes of the tensor.
+    fn total_bytes(&self) -> Result<u64, PlanError> {
+        if self.rows == 0 || self.cols == 0 {
+            return Err(PlanError::EmptyTensor {
+                tensor: self.name.clone(),
+            });
+        }
+        self.row_bytes()?.checked_mul(self.rows).ok_or_else(|| {
+            PlanError::InconsistentMetadata {
+                tensor: self.name.clone(),
+                why: "rows x row bytes overflows u64".into(),
+            }
+        })
+    }
+}
+
+/// One planned read: a contiguous byte range plus the sub-matrix it carries.
+///
+/// `row_begin/rows/col_begin/cols` locate the tile inside the logical matrix,
+/// so the compute endpoint can accumulate a partial result without knowing
+/// how the planner chose to cut.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Tile {
+    pub range: ByteRange,
+    pub row_begin: u64,
+    pub rows: u64,
+    pub col_begin: u64,
+    pub cols: u64,
+}
+
+/// The operation kinds the planner supports. The first is a tiled
+/// matrix-vector multiply against synthetic or real metadata.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpKind {
+    MatVec,
+}
+
+/// A complete, executable plan for one operation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlannedOp {
+    /// Stable within one model index; callers order by it.
+    pub id: u64,
+    pub kind: OpKind,
+    pub tensor: String,
+    /// Elements in the input vector (`x` of `y = W·x`).
+    pub input_elements: u64,
+    /// Elements in the output vector (`y`).
+    pub output_elements: u64,
+    /// Every tile in execution order; concatenated ranges cover the whole
+    /// tensor with no gaps and no overlaps.
+    pub tiles: Vec<Tile>,
+    /// Bytes the executor needs beyond the tiles: input plus output vectors.
+    pub workspace_bytes: u64,
+    pub output_bytes: u64,
+}
+
+impl PlannedOp {
+    /// True when every tile fits one slot and the coverage is exact.
+    pub fn is_well_formed(&self, slot_capacity: u64) -> bool {
+        if self.tiles.is_empty() {
+            return false;
+        }
+        let mut expected_start = match self.tiles.first() {
+            Some(t) => t.range.offset,
+            None => return false,
+        };
+        for t in &self.tiles {
+            if t.range.len == 0 || t.range.len > slot_capacity {
+                return false;
+            }
+            if t.range.offset != expected_start {
+                return false;
+            }
+            expected_start = t.range.end();
+        }
+        true
+    }
+}
+
+/// The planner. Holds nothing per-model: it plans from the metadata handed to
+/// it, so any source can execute the resulting plan.
+pub struct Planner {
+    slot_capacity: u64,
+    next_op_id: u64,
+}
+
+impl Planner {
+    /// A planner whose tiles must each fit `slot_capacity` bytes.
+    pub fn new(slot_capacity: u64) -> Self {
+        Self {
+            slot_capacity,
+            next_op_id: 0,
+        }
+    }
+
+    /// Plan `y = W·x` for one tensor.
+    ///
+    /// Tiles are cut row-major: whole rows per tile while a row fits, then
+    /// column tiles within a row when even one row does not. The plan always
+    /// covers the entire tensor.
+    pub fn plan_matvec(
+        &mut self,
+        tensor: &TensorMeta,
+        source_len: u64,
+    ) -> Result<PlannedOp, PlanError> {
+        let row_bytes = tensor.row_bytes()?;
+        let total = tensor.total_bytes()?;
+        if tensor.dtype.element_bytes() > self.slot_capacity {
+            return Err(PlanError::ElementExceedsSlot {
+                tensor: tensor.name.clone(),
+                element_bytes: tensor.dtype.element_bytes(),
+                slot_capacity: self.slot_capacity,
+            });
+        }
+        let end = tensor
+            .offset
+            .checked_add(total)
+            .ok_or_else(|| PlanError::InconsistentMetadata {
+                tensor: tensor.name.clone(),
+                why: "tensor offset + size overflows u64".into(),
+            })?;
+        if end > source_len {
+            return Err(PlanError::RangePastSource {
+                tensor: tensor.name.clone(),
+                range_end: end,
+                source_len,
+            });
+        }
+
+        let mut tiles = Vec::new();
+        if row_bytes <= self.slot_capacity {
+            let rows_per_tile = (self.slot_capacity / row_bytes).max(1);
+            let mut row = 0;
+            while row < tensor.rows {
+                let rows = rows_per_tile.min(tensor.rows - row);
+                let offset = tensor.offset + row * row_bytes;
+                tiles.push(Tile {
+                    range: ByteRange::new(offset, rows * row_bytes).map_err(|e| {
+                        PlanError::InconsistentMetadata {
+                            tensor: tensor.name.clone(),
+                            why: e.to_string(),
+                        }
+                    })?,
+                    row_begin: row,
+                    rows,
+                    col_begin: 0,
+                    cols: tensor.cols,
+                });
+                row += rows;
+            }
+        } else {
+            let cols_per_tile = self.slot_capacity / tensor.dtype.element_bytes();
+            let mut row = 0;
+            while row < tensor.rows {
+                let mut col = 0;
+                while col < tensor.cols {
+                    let cols = cols_per_tile.min(tensor.cols - col);
+                    let offset = tensor.offset + row * row_bytes + col * tensor.dtype.element_bytes();
+                    tiles.push(Tile {
+                        range: ByteRange::new(offset, cols * tensor.dtype.element_bytes())
+                            .map_err(|e| PlanError::InconsistentMetadata {
+                                tensor: tensor.name.clone(),
+                                why: e.to_string(),
+                            })?,
+                        row_begin: row,
+                        rows: 1,
+                        col_begin: col,
+                        cols,
+                    });
+                    col += cols;
+                }
+                row += 1;
+            }
+        }
+
+        let element = tensor.dtype.element_bytes();
+        let id = self.next_op_id;
+        self.next_op_id += 1;
+        Ok(PlannedOp {
+            id,
+            kind: OpKind::MatVec,
+            tensor: tensor.name.clone(),
+            input_elements: tensor.cols,
+            output_elements: tensor.rows,
+            workspace_bytes: tensor.cols * element + tensor.rows * element,
+            output_bytes: tensor.rows * element,
+            tiles,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tensor(name: &str, rows: u64, cols: u64, dtype: DType, offset: u64) -> TensorMeta {
+        TensorMeta {
+            name: name.into(),
+            offset,
+            rows,
+            cols,
+            dtype,
+        }
+    }
+
+    #[test]
+    fn plan_is_deterministic() {
+        let t = tensor("blk.0.ffn", 100, 64, DType::Bf16, 4096);
+        let mut a = Planner::new(8192);
+        let mut b = Planner::new(8192);
+        assert_eq!(a.plan_matvec(&t, 1 << 20).unwrap(), b.plan_matvec(&t, 1 << 20).unwrap());
+    }
+
+    #[test]
+    fn whole_rows_per_tile_when_a_row_fits() {
+        let t = tensor("w", 10, 64, DType::Bf16, 0);
+        let row_bytes = 64 * 2;
+        let mut p = Planner::new(row_bytes * 4);
+        let op = p.plan_matvec(&t, 1 << 20).unwrap();
+        assert_eq!(op.tiles.len(), 3, "4 + 4 + 2 rows");
+        assert_eq!(op.tiles[0].rows, 4);
+        assert_eq!(op.tiles[1].row_begin, 4);
+        assert_eq!(op.tiles[2].rows, 2);
+        assert!(op.is_well_formed(row_bytes * 4));
+    }
+
+    #[test]
+    fn column_tiles_when_one_row_exceeds_a_slot() {
+        let t = tensor("big", 3, 4096, DType::F32, 0);
+        let mut p = Planner::new(1024);
+        let op = p.plan_matvec(&t, 1 << 20).unwrap();
+        assert_eq!(op.tiles.len(), 3 * 16, "256 floats per slot, 16 tiles per row");
+        assert!(op.tiles.iter().all(|t| t.rows == 1));
+        assert_eq!(op.tiles[1].col_begin, 256);
+        assert_eq!(op.tiles[16].row_begin, 1);
+        assert!(op.is_well_formed(1024));
+    }
+
+    #[test]
+    fn coverage_is_exact_no_gaps_no_overlaps() {
+        for (rows, cols, cap, dtype) in [
+            (17, 33, 512, DType::Bf16),
+            (1, 1, 4096, DType::F32),
+            (128, 128, 4096, DType::Bf16),
+            (5, 5000, 1024, DType::F32),
+            (7, 3, 64, DType::U8),
+        ] {
+            let t = tensor("t", rows, cols, dtype, 1 << 12);
+            let mut p = Planner::new(cap);
+            let op = p.plan_matvec(&t, 1 << 20).unwrap();
+            assert!(op.is_well_formed(cap), "rows={rows} cols={cols} cap={cap}");
+            let covered: u64 = op.tiles.iter().map(|t| t.range.len).sum();
+            let expected = rows * cols * dtype.element_bytes();
+            assert_eq!(covered, expected);
+            let logical: u64 = op
+                .tiles
+                .iter()
+                .map(|t| t.rows * t.cols * dtype.element_bytes())
+                .sum();
+            assert_eq!(logical, expected, "logical elements cover the tensor");
+        }
+    }
+
+    #[test]
+    fn single_element_tensor_plans_as_one_tile() {
+        let t = tensor("tiny", 1, 1, DType::Bf16, 100);
+        let mut p = Planner::new(4096);
+        let op = p.plan_matvec(&t, 1 << 20).unwrap();
+        assert_eq!(op.tiles.len(), 1);
+        assert_eq!(op.tiles[0].range.len, 2);
+    }
+
+    #[test]
+    fn empty_tensor_is_rejected() {
+        let mut p = Planner::new(4096);
+        assert_eq!(
+            p.plan_matvec(&tensor("w", 0, 10, DType::F32, 0), 1 << 20).unwrap_err(),
+            PlanError::EmptyTensor { tensor: "w".into() }
+        );
+    }
+
+    #[test]
+    fn element_larger_than_slot_is_rejected_up_front() {
+        let mut p = Planner::new(1);
+        assert_eq!(
+            p.plan_matvec(&tensor("w", 2, 2, DType::F32, 0), 1 << 20).unwrap_err(),
+            PlanError::ElementExceedsSlot {
+                tensor: "w".into(),
+                element_bytes: 4,
+                slot_capacity: 1
+            }
+        );
+    }
+
+    #[test]
+    fn range_past_source_is_rejected() {
+        let t = tensor("w", 4, 4, DType::Bf16, 1 << 20);
+        let mut p = Planner::new(4096);
+        assert_eq!(
+            p.plan_matvec(&t, 1 << 12).unwrap_err(),
+            PlanError::RangePastSource {
+                tensor: "w".into(),
+                range_end: (1 << 20) + 32,
+                source_len: 1 << 12
+            }
+        );
+    }
+
+    #[test]
+    fn offset_overflow_is_inconsistent_metadata() {
+        let t = tensor("w", 1, 1, DType::F32, u64::MAX - 1);
+        let mut p = Planner::new(4096);
+        assert!(matches!(
+            p.plan_matvec(&t, u64::MAX).unwrap_err(),
+            PlanError::InconsistentMetadata { .. }
+        ));
+    }
+
+    #[test]
+    fn workspace_and_output_account_for_both_vectors() {
+        let t = tensor("w", 8, 16, DType::Bf16, 0);
+        let mut p = Planner::new(4096);
+        let op = p.plan_matvec(&t, 1 << 20).unwrap();
+        assert_eq!(op.input_elements, 16);
+        assert_eq!(op.output_elements, 8);
+        assert_eq!(op.workspace_bytes, (16 + 8) * 2);
+        assert_eq!(op.output_bytes, 8 * 2);
+    }
+
+    #[test]
+    fn op_ids_increase_across_plans() {
+        let mut p = Planner::new(4096);
+        let a = p
+            .plan_matvec(&tensor("a", 1, 1, DType::U8, 0), 1 << 20)
+            .unwrap();
+        let b = p
+            .plan_matvec(&tensor("b", 1, 1, DType::U8, 0), 1 << 20)
+            .unwrap();
+        assert_eq!(b.id, a.id + 1);
+    }
+}
