@@ -152,7 +152,12 @@ fn cmd_chat(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     };
     let max_tokens = flag(args, "--tokens", 64) as usize;
-    let rt = match architectures::llama::LlamaRuntime::open(&PathBuf::from(path)) {
+    let ctx = flag(args, "--ctx", 0) as usize;
+    let rt = match if ctx == 0 {
+        architectures::llama::LlamaRuntime::open(&PathBuf::from(path))
+    } else {
+        architectures::llama::LlamaRuntime::open_with_limits(&PathBuf::from(path), ctx)
+    } {
         Ok(rt) => rt,
         Err(e) => {
             eprintln!("model: {e}");
@@ -229,8 +234,13 @@ fn cmd_serve(args: &[String]) -> ExitCode {
     };
     let port = flag(args, "--port", 8080);
     let max_tokens = flag(args, "--tokens", 32) as usize;
+    let ctx = flag(args, "--ctx", 0) as usize;
     let path = PathBuf::from(path);
-    let rt = match architectures::llama::LlamaRuntime::open(&path) {
+    let rt = match if ctx == 0 {
+        architectures::llama::LlamaRuntime::open(&path)
+    } else {
+        architectures::llama::LlamaRuntime::open_with_limits(&path, ctx)
+    } {
         Ok(rt) => rt,
         Err(e) => {
             eprintln!("model: {e}");

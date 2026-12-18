@@ -14,7 +14,7 @@
 //! grows real cross-request batching, it goes behind this same interface.
 
 use crate::architectures::llama::LlamaRuntime;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -200,11 +200,7 @@ fn scheduler_loop(runtime: &mut LlamaRuntime, rx: &Receiver<Job>, counters: &Mut
         let queue_us = job.queued_at.elapsed().as_micros() as u64;
         let started = Instant::now();
         let prompt_tokens = runtime.prompt_tokens(&job.req.prompt) as u64;
-        let mut ids = Vec::new();
-        if let Some(bos) = runtime.tokenizer.bos() {
-            ids.push(bos);
-        }
-        ids.extend(runtime.tokenizer.encode(&job.req.prompt));
+        let ids = runtime.tokenizer.encode(&job.req.prompt);
         let result = runtime.generate_ids_checked(
             &ids,
             job.req.max_tokens,

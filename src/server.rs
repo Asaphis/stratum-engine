@@ -15,7 +15,6 @@ use crate::json::{parse as json_parse, Json};
 use crate::scheduler::{Request, Scheduler, SubmitError};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 

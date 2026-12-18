@@ -191,14 +191,9 @@ impl LlamaRuntime {
         })
     }
 
-    /// How many tokens a prompt encodes to, counting the BOS the generate
-    /// path prepends.
+    /// How many tokens a prompt encodes to, BOS included (encode adds it).
     pub fn prompt_tokens(&self, prompt: &str) -> usize {
-        let mut n = self.tokenizer.encode(prompt).len();
-        if self.tokenizer.bos().is_some() {
-            n += 1;
-        }
-        n
+        self.tokenizer.encode(prompt).len()
     }
 
     /// The context the KV cache was sized for.
@@ -405,7 +400,13 @@ impl LlamaRuntime {
             let w = self.vector("output_norm.weight")?;
             math::rms_norm(&mut h, &w, cfg.rms_eps);
         }
-        self.matvec("output.weight", &h)
+        // Tied-embedding models (Llama 3.2 1B among them) ship no separate
+        // output matrix; the token embedding table is the output projection.
+        if self.model.tensor_info("output.weight").is_some() {
+            self.matvec("output.weight", &h)
+        } else {
+            self.matvec("token_embd.weight", &h)
+        }
     }
 
     /// Greedy generation from encoded prompt ids; returns the new token ids.
@@ -449,7 +450,7 @@ impl LlamaRuntime {
                 .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
                 .map(|(i, _)| i)
                 .unwrap();
-            if Some(next) == eos {
+            if Some(next) == eos || self.tokenizer.is_stop(next) {
                 break;
             }
             out.push(next);
@@ -461,12 +462,10 @@ impl LlamaRuntime {
     }
 
     /// Encode, generate, decode: the engine's user-visible behaviour.
+    /// `encode` already opens with BOS; adding it again would feed the model
+    /// a doubled start-of-text token.
     pub fn generate(&mut self, prompt: &str, max_tokens: usize) -> Result<String, InferenceError> {
-        let mut ids = Vec::new();
-        if let Some(bos) = self.tokenizer.bos() {
-            ids.push(bos);
-        }
-        ids.extend(self.tokenizer.encode(prompt));
+        let ids = self.tokenizer.encode(prompt);
         let new = self.generate_ids(&ids, max_tokens)?;
         Ok(self.tokenizer.decode(&new))
     }
