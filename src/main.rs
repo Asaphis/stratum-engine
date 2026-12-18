@@ -11,6 +11,8 @@ mod io;
 mod math;
 mod model;
 mod pipeline;
+#[allow(dead_code)]
+mod storage;
 mod tier;
 mod tokenizer;
 
