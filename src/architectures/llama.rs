@@ -212,13 +212,20 @@ impl LlamaRuntime {
                 v: vec![0f32; kv_context * kv_dim],
             })
             .collect();
+        // Tile size is the read size of the whole engine. 4 KiB tiles (the
+        // synthetic-era default) cost one syscall per 4096 bytes: on a
+        // multi-gigabyte model that is hundreds of thousands of reads per
+        // token. 4 MiB tiles keep the pool's declared bound trivially small
+        // while cutting the read count by 1000x; the perf counters exist
+        // precisely to measure this choice.
+        let tile_bytes = 4 * 1024 * 1024;
         Ok(Self {
             model,
             tokenizer,
             cfg,
-            pool: BufferPool::new(2, 4096)
+            pool: BufferPool::new(2, tile_bytes)
                 .map_err(|e| InferenceError::Unsupported(format!("buffer pool: {e}")))?,
-            planner: Planner::new(4096),
+            planner: Planner::new(tile_bytes as u64),
             kv_cache,
             kv_context,
             counters: PerfCounters::default(),
@@ -942,7 +949,7 @@ pub(crate) mod tests {
     fn memory_report_covers_every_category() {
         let (p, rt, _w) = open_synthetic("report");
         let r = rt.memory_report();
-        assert_eq!(r.weight_pool_bytes, 2 * 4096);
+        assert_eq!(r.weight_pool_bytes, 2 * 4 * 1024 * 1024);
         let kv = (LAYERS * CONTEXT * rt.cfg.kv_dim() * 2 * 4) as u64;
         assert_eq!(r.kv_state_bytes, kv);
         assert!(r.activation_bytes > 0);
