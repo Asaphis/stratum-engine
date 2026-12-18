@@ -83,9 +83,19 @@ impl Value {
             Self::U32(v) => Some(*v as u64),
             Self::U64(v) => Some(*v),
             Self::I8(v) if *v >= 0 => Some(*v as u64),
+            Self::I16(v) if *v >= 0 => Some(*v as u64),
             Self::I32(v) if *v >= 0 => Some(*v as u64),
             Self::I64(v) if *v >= 0 => Some(*v as u64),
             _ => None,
+        }
+    }
+
+    /// Read a boolean flag. GGUF stores these as type 7, so they never reach
+    /// `as_u64`, but some writers store a 0/1 integer instead.
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            Self::Bool(v) => Some(*v),
+            other => other.as_u64().map(|v| v != 0),
         }
     }
 
@@ -375,6 +385,11 @@ impl Gguf {
         }
         self.file.seek(SeekFrom::Start(t.offset))?;
         self.file.read_exact(out)
+    }
+
+    /// Raw metadata value, if the key is present.
+    pub fn meta(&self, key: &str) -> Option<&Value> {
+        self.metadata.get(key)
     }
 
     pub fn meta_u64(&self, key: &str) -> Option<u64> {

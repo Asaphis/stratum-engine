@@ -16,6 +16,11 @@ pub struct Tokenizer {
     piece_to_id: HashMap<String, usize>,
     bos: Option<usize>,
     eos: Option<usize>,
+    /// Whether a fresh chunk of text gets SentencePiece's leading boundary
+    /// marker (`▁`). The GGUF flag `tokenizer.ggml.add_space_prefix` says
+    /// whether this model was trained with that marker. Gemma 4 sets it to
+    /// false, so the marker must not be added.
+    add_space_prefix: bool,
     /// id -> raw bytes, used for byte-fallback pieces.
     byte_pieces: HashMap<usize, u8>,
 }
@@ -66,6 +71,12 @@ impl Tokenizer {
 
         let bos = g.meta_u64("tokenizer.ggml.bos_token_id").map(|v| v as usize);
         let eos = g.meta_u64("tokenizer.ggml.eos_token_id").map(|v| v as usize);
+        // Absent means true: that is the SentencePiece default, and what every
+        // model that predates the flag assumes.
+        let add_space_prefix = g
+            .meta("tokenizer.ggml.add_space_prefix")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
 
         Ok(Self {
             pieces,
@@ -74,6 +85,7 @@ impl Tokenizer {
             piece_to_id,
             bos,
             eos,
+            add_space_prefix,
             byte_pieces,
         })
     }
@@ -100,11 +112,25 @@ impl Tokenizer {
         if let Some(b) = self.bos {
             ids.push(b);
         }
-        // SentencePiece's `add_dummy_prefix`: a leading boundary marker is how
-        // it records the start of a fresh chunk of text. Text that sits inside
-        // a template must not get one, which is what `encode_body` is for.
-        ids.extend(self.encode_normalized(&format!("\u{2581}{}", text.replace(' ', "\u{2581}"))));
+        // SentencePiece's `add_dummy_prefix`: a leading boundary marker records
+        // the start of a fresh chunk of text. Whether this model expects it is
+        // stated by `tokenizer.ggml.add_space_prefix` — Gemma 4 sets that to
+        // false, so adding the marker there feeds the model a token it was
+        // never trained on. Text that sits inside a template must not get one
+        // either, which is what `encode_body` is for.
+        let body = text.replace(' ', "\u{2581}");
+        let normalized = if self.add_space_prefix {
+            format!("\u{2581}{}", body)
+        } else {
+            body
+        };
+        ids.extend(self.encode_normalized(&normalized));
         ids
+    }
+
+    /// Whether this model wants a leading boundary marker on fresh text.
+    pub fn add_space_prefix(&self) -> bool {
+        self.add_space_prefix
     }
 
     /// Longest-match segmentation of already-normalised text, with no BOS.
@@ -228,20 +254,33 @@ mod tests {
     use super::*;
 
     fn toy() -> Tokenizer {
-        // ▁Hello, ▁world, <0x41>
-        let pieces = vec!["▁Hello".to_string(), "▁world".to_string(), "<0x41>".to_string()];
+        toy_with_prefix(true)
+    }
+
+    /// A tiny vocabulary with both the prefixed and unprefixed spellings of
+    /// the same word, so the `add_space_prefix` flag decides which one is used.
+    fn toy_with_prefix(add_space_prefix: bool) -> Tokenizer {
+        // ▁Hello, ▁world, <0x41>, Hello
+        let pieces = vec![
+            "▁Hello".to_string(),
+            "▁world".to_string(),
+            "<0x41>".to_string(),
+            "Hello".to_string(),
+        ];
         let mut piece_to_id = HashMap::new();
         piece_to_id.insert("▁Hello".to_string(), 0);
         piece_to_id.insert("▁world".to_string(), 1);
+        piece_to_id.insert("Hello".to_string(), 3);
         let mut byte_pieces = HashMap::new();
         byte_pieces.insert(2usize, 0x41u8);
         Tokenizer {
             pieces,
-            scores: vec![0.0; 3],
-            types: vec![1, 1, 6],
+            scores: vec![0.0; 4],
+            types: vec![1, 1, 6, 1],
             piece_to_id,
             bos: None,
             eos: None,
+            add_space_prefix,
             byte_pieces,
         }
     }
@@ -277,8 +316,8 @@ mod tests {
         // A fresh chunk of text gets a leading boundary, so it matches ▁Hello.
         assert_eq!(t.encode("Hello"), vec![0]);
         // Text inside a template already has its boundary supplied by the
-        // markers, so no prefix is added and nothing matches here.
-        assert_eq!(t.encode_body("Hello"), Vec::<usize>::new());
+        // markers, so no prefix is added and it matches the plain spelling.
+        assert_eq!(t.encode_body("Hello"), vec![3]);
     }
 
     #[test]
@@ -304,6 +343,34 @@ mod tests {
 
     #[test]
     fn vocab_size_matches() {
-        assert_eq!(toy().vocab_size(), 3);
+        assert_eq!(toy().vocab_size(), 4);
+    }
+
+    #[test]
+    fn add_space_prefix_false_omits_the_leading_boundary() {
+        // Gemma 4 sets tokenizer.ggml.add_space_prefix = false, so fresh text
+        // must be tokenized without SentencePiece's leading boundary marker.
+        // "Hello" is id 3, "▁Hello" is id 0.
+        let t = toy_with_prefix(false);
+        assert!(!t.add_space_prefix());
+        assert_eq!(t.encode("Hello"), vec![3], "must not prepend the boundary");
+    }
+
+    #[test]
+    fn add_space_prefix_true_keeps_the_leading_boundary() {
+        // The SentencePiece default: a fresh chunk of text starts with the
+        // boundary marker.
+        let t = toy_with_prefix(true);
+        assert!(t.add_space_prefix());
+        assert_eq!(t.encode("Hello"), vec![0], "must prepend the boundary");
+    }
+
+    #[test]
+    fn add_space_prefix_does_not_change_template_text() {
+        // Text inside a template never gets the boundary, whatever the flag.
+        // That is the case that produced id 26352 ('▁Hello') instead of 9259
+        // ('Hello') in the chat prompt.
+        let t = toy_with_prefix(false);
+        assert_eq!(t.encode_body("Hello"), vec![3]);
     }
 }
