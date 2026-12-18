@@ -16,6 +16,8 @@ mod model;
 mod planner;
 mod pipeline;
 #[allow(dead_code)]
+mod executor;
+#[allow(dead_code)]
 mod storage;
 mod tier;
 mod tokenizer;

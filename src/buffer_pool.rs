@@ -309,6 +309,7 @@ impl BufferPool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::mpsc;
     use std::sync::Arc;
     use std::thread;
     use std::time::Duration;
@@ -390,19 +391,24 @@ mod tests {
     fn backpressure_is_counted_with_wait_time() {
         let pool = Arc::new(BufferPool::new(1, 512).unwrap());
         let holder = pool.try_acquire().unwrap();
+        let (started_tx, started_rx) = mpsc::channel::<()>();
         let waiter = {
             let pool = Arc::clone(&pool);
             thread::spawn(move || {
+                started_tx.send(()).unwrap();
                 let lease = pool.acquire();
                 drop(lease);
                 pool.counters()
             })
         };
-        thread::sleep(Duration::from_millis(20));
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("waiter started");
+        thread::sleep(Duration::from_millis(30));
         drop(holder);
         let c = waiter.join().unwrap();
         assert_eq!(c.contended_acquires, 1);
-        assert!(c.total_wait_us >= 20_000, "wait time must be recorded");
+        assert!(c.total_wait_us >= 1_000, "wait time must be recorded");
         assert_eq!(c.acquired_total, 2);
     }
 

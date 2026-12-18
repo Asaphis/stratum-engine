@@ -158,6 +158,8 @@ pub struct PlannedOp {
     pub input_elements: u64,
     /// Elements in the output vector (`y`).
     pub output_elements: u64,
+    /// The stored element type, carried so the endpoint can decode tiles.
+    pub dtype: DType,
     /// Every tile in execution order; concatenated ranges cover the whole
     /// tensor with no gaps and no overlaps.
     pub tiles: Vec<Tile>,
@@ -294,6 +296,7 @@ impl Planner {
             tensor: tensor.name.clone(),
             input_elements: tensor.cols,
             output_elements: tensor.rows,
+            dtype: tensor.dtype,
             workspace_bytes: tensor.cols * element + tensor.rows * element,
             output_bytes: tensor.rows * element,
             tiles,
