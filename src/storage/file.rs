@@ -23,6 +23,13 @@ impl FileWeightSource {
             file: DirectFile::open(path)?,
         })
     }
+
+    /// Open `path` through the kernel page cache, for models that fit in RAM.
+    pub fn open_cached(path: &Path) -> io::Result<Self> {
+        Ok(Self {
+            file: DirectFile::open_cached(path)?,
+        })
+    }
 }
 
 impl WeightSource for FileWeightSource {

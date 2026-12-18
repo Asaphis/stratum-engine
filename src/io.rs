@@ -31,6 +31,17 @@ impl DirectFile {
         Ok(Self { file, len })
     }
 
+    /// Open `path` through the kernel page cache.
+    ///
+    /// The right mode when the whole model fits in RAM: after the first pass
+    /// the kernel serves reads at memory speed, and the O_DIRECT discipline
+    /// that protects a larger-than-RAM working set is pure overhead.
+    pub fn open_cached(path: &Path) -> io::Result<Self> {
+        let file = OpenOptions::new().read(true).open(path)?;
+        let len = file.metadata()?.len();
+        Ok(Self { file, len })
+    }
+
     pub fn len(&self) -> u64 {
         self.len
     }
@@ -46,6 +57,9 @@ impl DirectFile {
     /// buffer. The final block of a file whose length is not a multiple of
     /// [`ALIGN`] is short at the device level, so reads tolerate a short
     /// transfer there and still deliver exactly the requested bytes.
+    ///
+    /// Staging goes through a per-thread reusable buffer, so steady-state
+    /// tile reads neither allocate nor zero their scratch.
     pub fn read_at(&self, offset: u64, out: &mut [u8]) -> io::Result<()> {
         if out.is_empty() {
             return Ok(());
@@ -57,17 +71,12 @@ impl DirectFile {
             ));
         }
 
-        // Round the start down and the end up to block boundaries, but never
-        // past the end of the file.
-        let start = offset & !(ALIGN as u64 - 1);
-        let end = (offset + out.len() as u64)
-            .min(self.len)
-            .div_ceil(ALIGN as u64)
-            * ALIGN as u64;
-        let span = (end - start) as usize;
-
         let out_aligned = (out.as_ptr() as usize) % ALIGN == 0;
-        if start == offset && span == out.len() && out_aligned {
+        let start = offset & !(ALIGN as u64 - 1);
+        let want_end = (offset + out.len() as u64).min(self.len);
+        let whole = (want_end - offset) as usize == out.len();
+
+        if out_aligned && whole && start == offset && out.len() % ALIGN == 0 {
             let got = self.read_up_to(out, offset)?;
             if got < out.len() {
                 return Err(io::Error::new(
@@ -78,18 +87,19 @@ impl DirectFile {
             return Ok(());
         }
 
-        // Unaligned: stage through an aligned scratch buffer.
-        let mut scratch = AlignedBuf::new(span)?;
-        let got = self.read_up_to(&mut scratch.as_mut_slice()[..span], start)?;
-        let skip = (offset - start) as usize;
-        if got.saturating_sub(skip) < out.len() {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "short read inside the requested range",
-            ));
-        }
-        out.copy_from_slice(&scratch.as_slice()[skip..skip + out.len()]);
-        Ok(())
+        let span = (want_end.div_ceil(ALIGN as u64) * ALIGN as u64 - start) as usize;
+        with_stage(span, |stage| {
+            let got = self.read_up_to(&mut stage[..span], start)?;
+            let skip = (offset - start) as usize;
+            if got.saturating_sub(skip) < out.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "short read inside the requested range",
+                ));
+            }
+            out.copy_from_slice(&stage[skip..skip + out.len()]);
+            Ok(())
+        })
     }
 
     /// Read up to `buf.len()` bytes at `offset`, tolerating the short final
@@ -124,7 +134,35 @@ impl DirectFile {
     }
 }
 
+/// Run `f` with a per-thread aligned staging buffer of at least `span` bytes.
+///
+/// The buffer is allocated once per thread and reused across calls, grown in
+/// place only when a larger span arrives: steady-state reads on the tile hot
+/// path pay no allocation and no page faults.
+fn with_stage<R>(span: usize, f: impl FnOnce(&mut [u8]) -> io::Result<R>) -> io::Result<R> {
+    thread_local! {
+        static STAGE: std::cell::RefCell<Option<AlignedBuf>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    STAGE.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let grow = match slot.as_ref() {
+            Some(buf) => buf.capacity() < span,
+            None => true,
+        };
+        if grow {
+            *slot = Some(AlignedBuf::new(span)?);
+        }
+        let buf = slot.as_mut().expect("stage buffer just created");
+        f(&mut buf.as_mut_slice()[..span])
+    })
+}
+
 /// A page-aligned byte buffer, required for `O_DIRECT` transfers.
+///
+/// The buffer is not zeroed: every use writes the bytes before reading them
+/// back, and on the tile hot path a zeroing pass would cost a full memset
+/// of the transfer size per read.
 pub struct AlignedBuf {
     ptr: *mut u8,
     cap: usize,
@@ -138,7 +176,6 @@ impl AlignedBuf {
         if rc != 0 || ptr.is_null() {
             return Err(io::Error::from_raw_os_error(rc));
         }
-        unsafe { std::ptr::write_bytes(ptr as *mut u8, 0, cap) };
         Ok(Self {
             ptr: ptr as *mut u8,
             cap,

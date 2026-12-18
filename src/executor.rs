@@ -104,12 +104,37 @@ pub trait ExecutionEndpoint {
 
 /// The reference CPU endpoint for tiled matrix-vector multiply.
 ///
-/// Elements are decoded to f32 with the plan's dtype, multiplied against the
-/// matching slice of the input vector, and accumulated into the output rows
-/// the tile covers. For a column tile the contribution lands in `acc[row]`
-/// as a partial dot product, which is exact across tiles because planned
-/// ranges never overlap.
+/// Elements are decoded to f32 with the plan's dtype and multiplied against
+/// the matching slice of the input vector as they arrive, one small chunk at
+/// a time. Decoding the whole tile first would cost a tile-sized f32
+/// allocation and a full extra pass over the data per tile; fusing decode
+/// into the dot product keeps the working set to the chunk in registers and
+/// cache. For a column tile the contribution lands in `acc[row]` as a
+/// partial dot product, which is exact across tiles because planned ranges
+/// never overlap.
 pub struct MatVecEndpoint;
+
+/// Weight elements decoded per dot-product chunk. Fits comfortably in L1;
+/// chunks are the unit of the fused decode loop.
+const DECODE_CHUNK: usize = 1024;
+
+/// Decode `n` weight elements from `src` into `dst`.
+fn decode_into(src: &[u8], dtype: crate::planner::DType, dst: &mut [f32]) {
+    match dtype {
+        crate::planner::DType::F32 => {
+            for (v, chunk) in dst.iter_mut().zip(src.chunks_exact(4)) {
+                *v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            }
+        }
+        crate::planner::DType::Bf16 => math::bf16_to_f32(src, dst),
+        crate::planner::DType::F16 => math::f16_to_f32(src, dst),
+        crate::planner::DType::U8 => {
+            for (v, b) in dst.iter_mut().zip(src.iter()) {
+                *v = *b as f32;
+            }
+        }
+    }
+}
 
 impl ExecutionEndpoint for MatVecEndpoint {
     fn execute(
@@ -144,30 +169,21 @@ impl ExecutionEndpoint for MatVecEndpoint {
             "planner and tile bytes disagree"
         );
 
-        let mut values = vec![0f32; elements];
-        match op.dtype {
-            crate::planner::DType::F32 => {
-                for (v, chunk) in values.iter_mut().zip(tile_bytes.chunks_exact(4)) {
-                    *v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-                }
-            }
-            crate::planner::DType::Bf16 => math::bf16_to_f32(tile_bytes, &mut values),
-            crate::planner::DType::F16 => math::f16_to_f32(tile_bytes, &mut values),
-            crate::planner::DType::U8 => {
-                for (v, b) in values.iter_mut().zip(tile_bytes.iter()) {
-                    *v = *b as f32;
-                }
-            }
-        }
-
+        let cols = tile.cols as usize;
+        let eb = element;
+        let x = &input[tile.col_begin as usize..(tile.col_begin + tile.cols) as usize];
+        let mut values = [0f32; DECODE_CHUNK];
         for r in 0..tile.rows as usize {
             let row = tile.row_begin as usize + r;
-            let start = r * tile.cols as usize;
-            let end = start + tile.cols as usize;
-            let x = &input[tile.col_begin as usize..(tile.col_begin + tile.cols) as usize];
+            let row_base = r * cols;
             let mut sum = 0f32;
-            for (w, xi) in values[start..end].iter().zip(x.iter()) {
-                sum += w * xi;
+            for (c, xc) in x.chunks(DECODE_CHUNK).enumerate() {
+                let n = xc.len();
+                let base = (row_base + c * DECODE_CHUNK) * eb;
+                decode_into(&tile_bytes[base..base + n * eb], op.dtype, &mut values[..n]);
+                for (w, xi) in values[..n].iter().zip(xc.iter()) {
+                    sum += w * xi;
+                }
             }
             acc[row] += sum;
         }
@@ -185,7 +201,7 @@ pub fn run_matvec(
     source: &dyn WeightSource,
     planner: &mut Planner,
     pool: &BufferPool,
-    endpoint: &dyn ExecutionEndpoint,
+    endpoint: &(dyn ExecutionEndpoint + Sync),
     tensor: &TensorMeta,
     input: &[f32],
 ) -> Result<Vec<f32>, SliceError> {
@@ -199,30 +215,88 @@ pub fn run_matvec_stats(
     source: &dyn WeightSource,
     planner: &mut Planner,
     pool: &BufferPool,
-    endpoint: &dyn ExecutionEndpoint,
+    endpoint: &(dyn ExecutionEndpoint + Sync),
     tensor: &TensorMeta,
     input: &[f32],
 ) -> Result<(Vec<f32>, MatVecStats), SliceError> {
+    run_matvec_stats_parallel(source, planner, pool, endpoint, tensor, input, 1)
+}
+
+/// The matvec executed by `threads` workers.
+///
+/// The plan's tiles are cut into contiguous chunks, one per worker. Each
+/// worker leases its own slot, reads its tiles, and accumulates into a
+/// private accumulator, because a chunk boundary can split a row in the
+/// column-tiled case. The private results are summed in chunk order, so the
+/// output is deterministic for a given plan and thread count, and identical
+/// to the single-threaded path when `threads` is 1. Reads run through the
+/// same fixed pool: with one slot per worker the pool's declared bound is
+/// `threads * slot_capacity`, still constant as the model grows.
+pub fn run_matvec_stats_parallel(
+    source: &dyn WeightSource,
+    planner: &mut Planner,
+    pool: &BufferPool,
+    endpoint: &(dyn ExecutionEndpoint + Sync),
+    tensor: &TensorMeta,
+    input: &[f32],
+    threads: usize,
+) -> Result<(Vec<f32>, MatVecStats), SliceError> {
     let op = planner.plan_matvec(tensor, source.len()?)?;
-    let mut acc = vec![0f32; op.output_elements as usize];
+    let out_elements = op.output_elements as usize;
+    let workers = threads.max(1).min(op.tiles.len().max(1));
+    let chunk_len = op.tiles.len().div_ceil(workers);
+
     let mut stats = MatVecStats {
         tiles: op.tiles.len() as u64,
         ..MatVecStats::default()
     };
-    for tile in &op.tiles {
-        let mut lease = pool.acquire();
-        let t_read = std::time::Instant::now();
-        source
-            .read_exact_at(tile.range.offset, lease.as_mut_slice(tile.range.len as usize))
-            .map_err(SliceError::Storage)?;
-        stats.storage_us += t_read.elapsed().as_micros() as u64;
-        let bytes = lease.as_slice(tile.range.len as usize).to_vec();
-        let t_compute = std::time::Instant::now();
-        endpoint
-            .execute(&op, tile, &bytes, input, &mut acc)
-            .map_err(SliceError::Compute)?;
-        stats.compute_us += t_compute.elapsed().as_micros() as u64;
-        drop(lease);
+    let mut acc = vec![0f32; out_elements];
+
+    let parts: Vec<Result<(Vec<f32>, MatVecStats), SliceError>> =
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = op
+                .tiles
+                .chunks(chunk_len)
+                .map(|chunk| {
+                    let source = &*source;
+                    let pool = &*pool;
+                    let endpoint = &*endpoint;
+                    let op = &op;
+                    let input = input;
+                    scope.spawn(move || {
+                        let mut local = vec![0f32; out_elements];
+                        let mut stats = MatVecStats::default();
+                        for tile in chunk {
+                            let mut lease = pool.acquire();
+                            let len = tile.range.len as usize;
+                            let t_read = std::time::Instant::now();
+                            source.read_exact_at(tile.range.offset, lease.as_mut_slice(len))?;
+                            stats.storage_us += t_read.elapsed().as_micros() as u64;
+                            let t_compute = std::time::Instant::now();
+                            endpoint.execute(op, tile, lease.as_slice(len), input, &mut local)?;
+                            stats.compute_us += t_compute.elapsed().as_micros() as u64;
+                            drop(lease);
+                        }
+                        Ok((local, stats))
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| match handle.join() {
+                    Ok(result) => result,
+                    Err(panic) => std::panic::resume_unwind(panic),
+                })
+                .collect()
+        });
+
+    for part in parts {
+        let (local, part_stats) = part?;
+        stats.storage_us += part_stats.storage_us;
+        stats.compute_us += part_stats.compute_us;
+        for (a, b) in acc.iter_mut().zip(local.iter()) {
+            *a += b;
+        }
     }
     stats.bytes_read = op.tiles.iter().map(|t| t.range.len).sum();
     Ok((acc, stats))
@@ -506,5 +580,96 @@ mod tests {
         assert!(stats.tiles >= 1);
         assert_eq!(stats.bytes_read, (8 * 16 * 4) as u64);
         assert!(stats.storage_us <= u64::MAX);
+    }
+
+    #[test]
+    fn parallel_workers_match_the_single_threaded_result() {
+        for (rows, cols, cap) in [(64u64, 32u64, 256u64), (8, 4096, 512), (128, 128, 1024)] {
+            let (meta, bytes, values) = f32_weights(rows, cols);
+            let src = Bytes(&bytes);
+            let x = input_vector(cols);
+            let expected = reference_matvec(&values, rows, cols, &x);
+
+            let pool = BufferPool::new(4, cap as usize).unwrap();
+            let mut planner = Planner::new(cap);
+            let (single, _) =
+                run_matvec_stats(&src, &mut planner, &pool, &MatVecEndpoint, &meta, &x).unwrap();
+
+            let pool = BufferPool::new(4, cap as usize).unwrap();
+            let mut planner = Planner::new(cap);
+            let (multi, _) = run_matvec_stats_parallel(
+                &src, &mut planner, &pool, &MatVecEndpoint, &meta, &x, 4,
+            )
+            .unwrap();
+
+            for (a, b) in single.iter().zip(multi.iter()) {
+                assert!((a - b).abs() < 1e-4, "single {a} vs parallel {b}");
+            }
+            for (a, b) in multi.iter().zip(expected.iter()) {
+                assert!((a - b).abs() < 1e-3, "parallel {a} vs reference {b}");
+            }
+            assert_eq!(pool.counters().live_leases, 0);
+        }
+    }
+
+    #[test]
+    fn parallel_execution_is_deterministic_across_runs() {
+        let (meta, bytes, _values) = f32_weights(96, 96);
+        let src = Bytes(&bytes);
+        let x = input_vector(96);
+        let mut first = None;
+        for _ in 0..3 {
+            let pool = BufferPool::new(4, 512).unwrap();
+            let mut planner = Planner::new(512);
+            let (out, _) = run_matvec_stats_parallel(
+                &src, &mut planner, &pool, &MatVecEndpoint, &meta, &x, 4,
+            )
+            .unwrap();
+            first = match first {
+                None => Some(out),
+                Some(prev) => {
+                    assert_eq!(prev, out, "parallel output must not vary run to run");
+                    Some(prev)
+                }
+            };
+        }
+    }
+
+    #[test]
+    fn more_workers_than_tiles_is_harmless() {
+        let (meta, bytes, values) = f32_weights(4, 4);
+        let src = Bytes(&bytes);
+        let x = input_vector(4);
+        let pool = BufferPool::new(8, 4096).unwrap();
+        let mut planner = Planner::new(4096);
+        let (out, stats) =
+            run_matvec_stats_parallel(&src, &mut planner, &pool, &MatVecEndpoint, &meta, &x, 16)
+                .unwrap();
+        let expected = reference_matvec(&values, 4, 4, &x);
+        for (a, b) in out.iter().zip(expected.iter()) {
+            assert!((a - b).abs() < 1e-4);
+        }
+        assert_eq!(stats.tiles, 1);
+    }
+
+    #[test]
+    fn a_failing_worker_reports_storage_error_and_releases_leases() {
+        let (meta, _bytes, _values) = f32_weights(64, 64);
+        let failing = MockWeightSource::with_faults(
+            64 * 64 * 4,
+            crate::storage::mock::Faults {
+                fail_after: Some(1),
+                ..Default::default()
+            },
+        );
+        let pool = BufferPool::new(4, 4096).unwrap();
+        let mut planner = Planner::new(4096);
+        let x = vec![1f32; 64];
+        let err = run_matvec_stats_parallel(
+            &failing, &mut planner, &pool, &MatVecEndpoint, &meta, &x, 4,
+        )
+        .unwrap_err();
+        assert!(matches!(err, SliceError::Storage(_)));
+        assert_eq!(pool.counters().live_leases, 0);
     }
 }

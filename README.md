@@ -21,7 +21,7 @@ becomes disk size instead of memory size.
 | `storage/` | The storage contract: a source reports its length and fills caller buffers at a byte offset — nothing more. `FileWeightSource` (O_DIRECT, 4096-byte alignment), a GGUF adapter, and a mock source for tests. |
 | `buffer_pool.rs` | A fixed pool of aligned buffers with a declared byte bound, leased per read, with backpressure when exhausted. Dropped leases release their slot on every path, including errors and cancellation. |
 | `planner.rs` | Turns a matvec over a stored tensor into bounded byte-range tiles that each fit one pool slot. |
-| `executor.rs` | Runs a planned matvec tile by tile: lease, read, compute, release. Reports tiles, bytes read, storage time, compute time. |
+| `executor.rs` | Runs a planned matvec tile by tile: lease, read, compute, release. Tiles are split across parallel workers — one leased slot each, disjoint accumulators summed in deterministic order. Reports tiles, bytes read, storage time, compute time. |
 | `architectures/llama.rs` | The full llama graph on the new runtime: GQA, RoPE, SwiGLU, per-layer KV cache, greedy decode. Correctness is gated by an independent f64 reference implementation of the whole forward pass. |
 | `accounting.rs` | Memory budget by category (weight pool, KV state, activations, metadata) and performance counters with prefill and decode kept separate. |
 | `scheduler.rs` | A bounded request queue feeding one runtime, with per-request cancellation between tokens. Requests execute one at a time; cross-request batching is deliberately not claimed. |
@@ -86,7 +86,7 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
 |---|---|
 | **Storage** | One small contract (`WeightSource`): length plus exact byte ranges into caller-owned buffers. Local O_DIRECT today; any backing store can sit behind the same contract. |
 | **Memory** | A declared byte bound for the weight pool, set at open, never grown. Leases carry the bound; the pool applies backpressure. KV cache and activations are accounted separately and explicitly limited. |
-| **Compute** | Tile-by-tile matvec: a tile's bytes are read into a leased buffer, decoded (F32/F16/BF16), and reduced — then the lease is dropped before the next tile is read. |
+| **Compute** | Tile-by-tile matvec with fused decode+reduce (no full-tile f32 scratch), executed by parallel workers — reads and compute both scale with the worker count (`--threads`, default: cores capped at 8). One leased slot per worker keeps the pool bound `slots × 4 MiB`, constant as the model grows. |
 | **Scheduling** | Bounded queue, per-request state, cancellation between tokens. Batching comes only when requests can be aligned so one read serves several of them without corrupting any output. |
 | **Server** | OpenAI-compatible HTTP as a thin wrapper over the scheduler — no second inference path. |
 

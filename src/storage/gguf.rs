@@ -60,6 +60,14 @@ impl GgufModelSource {
         })
     }
 
+    /// The same, with the weight payload read through the page cache.
+    pub fn open_cached(path: &Path) -> std::io::Result<Self> {
+        Ok(Self {
+            gguf: Gguf::open(path)?,
+            source: FileWeightSource::open_cached(path)?,
+        })
+    }
+
     /// The backing source every planned read goes through.
     pub fn source(&self) -> &dyn super::WeightSource {
         &self.source

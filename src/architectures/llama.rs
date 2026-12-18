@@ -9,7 +9,7 @@
 
 use crate::accounting::{MemoryReport, PerfCounters};
 use crate::buffer_pool::BufferPool;
-use crate::executor::{run_matvec_stats, MatVecEndpoint, SliceError};
+use crate::executor::{run_matvec_stats_parallel, MatVecEndpoint, SliceError};
 use crate::gguf::Gguf;
 use crate::math;
 use crate::planner::Planner;
@@ -173,6 +173,10 @@ pub struct LlamaRuntime {
     kv_context: usize,
     /// Bytes before the first tensor, parsed once at open.
     metadata_bytes: u64,
+    /// Worker count for the parallel tile executor.
+    pub threads: usize,
+    /// Whether weight reads go through the page cache instead of O_DIRECT.
+    pub cached: bool,
     /// Measurements of the planned path, accumulated across forward passes.
     pub counters: PerfCounters,
 }
@@ -183,6 +187,14 @@ struct KvLayer {
 }
 
 impl LlamaRuntime {
+    /// The default tile-executor thread count: all cores, capped at 8.
+    pub fn default_threads() -> usize {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(8)
+    }
+
     /// Open a model with the full context its metadata declares.
     pub fn open(path: &Path) -> Result<Self, InferenceError> {
         Self::open_with_limits(path, usize::MAX)
@@ -192,12 +204,34 @@ impl LlamaRuntime {
     /// the model's context clamped to `max_context`, and any position past
     /// that limit is rejected instead of silently overrunning the cache.
     pub fn open_with_limits(path: &Path, max_context: usize) -> Result<Self, InferenceError> {
+        Self::open_with(path, max_context, 0, false)
+    }
+
+    /// Open with every runtime knob explicit. `threads` of 0 selects
+    /// [`Self::default_threads`]; `cached` reads weights through the page
+    /// cache instead of direct I/O, which is the right choice when the whole
+    /// model fits in RAM.
+    pub fn open_with(
+        path: &Path,
+        max_context: usize,
+        threads: usize,
+        cached: bool,
+    ) -> Result<Self, InferenceError> {
+        let threads = if threads == 0 {
+            Self::default_threads()
+        } else {
+            threads
+        };
         let gguf = Gguf::open(path)?;
         let cfg = LlamaConfig::from_gguf(&gguf)?;
         let tokenizer = Tokenizer::from_gguf(path)?;
         let metadata_bytes = gguf.data_offset;
         drop(gguf);
-        let model = GgufModelSource::open(path)?;
+        let model = if cached {
+            GgufModelSource::open_cached(path)?
+        } else {
+            GgufModelSource::open(path)?
+        };
 
         let kv_context = cfg.context.min(max_context);
         if kv_context == 0 {
@@ -223,13 +257,17 @@ impl LlamaRuntime {
             model,
             tokenizer,
             cfg,
-            pool: BufferPool::new(2, tile_bytes)
+            // One slot per worker so parallel tile reads never contend; the
+            // declared bound stays `slots * 4 MiB`, constant as the model grows.
+            pool: BufferPool::new(threads.max(2), tile_bytes)
                 .map_err(|e| InferenceError::Unsupported(format!("buffer pool: {e}")))?,
             planner: Planner::new(tile_bytes as u64),
             kv_cache,
             kv_context,
             counters: PerfCounters::default(),
             metadata_bytes,
+            threads,
+            cached,
         })
     }
 
@@ -273,13 +311,14 @@ impl LlamaRuntime {
 
     fn matvec(&mut self, name: &str, x: &[f32]) -> Result<Vec<f32>, InferenceError> {
         let meta = self.model.tensor_meta(name)?;
-        let (out, stats) = run_matvec_stats(
+        let (out, stats) = run_matvec_stats_parallel(
             self.model.source(),
             &mut self.planner,
             &self.pool,
             &MatVecEndpoint,
             &meta,
             x,
+            self.threads,
         )
         .map_err(InferenceError::from)?;
         self.counters.add_matvec(&stats);
@@ -949,7 +988,8 @@ pub(crate) mod tests {
     fn memory_report_covers_every_category() {
         let (p, rt, _w) = open_synthetic("report");
         let r = rt.memory_report();
-        assert_eq!(r.weight_pool_bytes, 2 * 4 * 1024 * 1024);
+        let slots = rt.threads.max(2) as u64;
+        assert_eq!(r.weight_pool_bytes, slots * 4 * 1024 * 1024);
         let kv = (LAYERS * CONTEXT * rt.cfg.kv_dim() * 2 * 4) as u64;
         assert_eq!(r.kv_state_bytes, kv);
         assert!(r.activation_bytes > 0);

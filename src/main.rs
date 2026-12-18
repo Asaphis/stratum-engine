@@ -66,6 +66,12 @@ OPTIONS:
     --prompt <s>  Text to send to `generate`/`infer` (default: Hello)
     --tokens <n>  Reply token budget for `infer`/`perf`/`chat`/`serve`
     --port <n>    Port for `serve` (default 8080, loopback only)
+    --ctx <n>     Cap the KV cache at n tokens (chat/serve/perf)
+    --threads <n> Parallel tile workers for the new runtime (default: cores
+                  capped at 8)
+    --cached      Read weights through the page cache instead of direct I/O.
+                  Faster once the model fits in RAM; skips the O_DIRECT
+                  discipline that protects larger-than-RAM models.
     --raw         `generate`: skip the chat template, encode the text as-is
 ";
 
@@ -101,6 +107,25 @@ fn flag(args: &[String], name: &str, default: u64) -> u64 {
         .find(|w| w[0] == name)
         .and_then(|w| w[1].parse().ok())
         .unwrap_or(default)
+}
+
+fn has_flag(args: &[String], name: &str) -> bool {
+    args.iter().any(|a| a == name)
+}
+
+/// Open the storage-to-compute runtime with the flags the CLI commands share.
+fn open_runtime(
+    path: &PathBuf,
+    ctx: usize,
+    args: &[String],
+) -> Result<architectures::llama::LlamaRuntime, architectures::llama::InferenceError> {
+    let threads = flag(args, "--threads", 0) as usize;
+    let cached = has_flag(args, "--cached");
+    if ctx == 0 {
+        architectures::llama::LlamaRuntime::open_with(path, usize::MAX, threads, cached)
+    } else {
+        architectures::llama::LlamaRuntime::open_with(path, ctx, threads, cached)
+    }
 }
 
 fn cmd_bench(args: &[String]) -> ExitCode {
@@ -153,11 +178,7 @@ fn cmd_chat(args: &[String]) -> ExitCode {
     };
     let max_tokens = flag(args, "--tokens", 64) as usize;
     let ctx = flag(args, "--ctx", 0) as usize;
-    let rt = match if ctx == 0 {
-        architectures::llama::LlamaRuntime::open(&PathBuf::from(path))
-    } else {
-        architectures::llama::LlamaRuntime::open_with_limits(&PathBuf::from(path), ctx)
-    } {
+    let rt = match open_runtime(&PathBuf::from(path), ctx, args) {
         Ok(rt) => rt,
         Err(e) => {
             eprintln!("model: {e}");
@@ -236,11 +257,7 @@ fn cmd_serve(args: &[String]) -> ExitCode {
     let max_tokens = flag(args, "--tokens", 32) as usize;
     let ctx = flag(args, "--ctx", 0) as usize;
     let path = PathBuf::from(path);
-    let rt = match if ctx == 0 {
-        architectures::llama::LlamaRuntime::open(&path)
-    } else {
-        architectures::llama::LlamaRuntime::open_with_limits(&path, ctx)
-    } {
+    let rt = match open_runtime(&path, ctx, args) {
         Ok(rt) => rt,
         Err(e) => {
             eprintln!("model: {e}");
@@ -287,11 +304,7 @@ fn cmd_perf(args: &[String]) -> ExitCode {
         .unwrap_or_else(|| "Hello".into());
 
     println!("stratum perf (storage-to-compute runtime)");
-    let mut rt = match if limit == 0 {
-        architectures::llama::LlamaRuntime::open(&path)
-    } else {
-        architectures::llama::LlamaRuntime::open_with_limits(&path, limit)
-    } {
+    let mut rt = match open_runtime(&path, limit, args) {
         Ok(rt) => rt,
         Err(e) => {
             eprintln!("model: {e}");
@@ -299,9 +312,16 @@ fn cmd_perf(args: &[String]) -> ExitCode {
         }
     };
     let cfg = rt.cfg;
+    let io_mode = if rt.cached { "page cache" } else { "O_DIRECT" };
     println!(
         "  model     {} layers, {} embd, {} heads ({} kv), ctx {} (kv sized for {})",
         cfg.layers, cfg.n_embd, cfg.n_heads, cfg.n_kv_heads, cfg.context, rt.kv_context()
+    );
+    println!(
+        "  runtime   {} tile workers, {} MiB tiles, {}",
+        rt.threads,
+        rt.pool_counters().slot_capacity / (1024 * 1024),
+        io_mode
     );
 
     println!("\nmemory budget by category:");
@@ -329,7 +349,10 @@ fn cmd_perf(args: &[String]) -> ExitCode {
         let avg = rt.counters.bytes_read as f64 / tiles as f64;
         println!("  avg tile         {:.0} bytes over {} tiles", avg, tiles);
     }
-    println!("  read overlap     none: reads are synchronous in this path");
+    println!(
+        "  read overlap     {} parallel workers, sum of worker times",
+        rt.threads
+    );
     println!("\noutput: {out:?}");
     ExitCode::SUCCESS
 }
@@ -348,7 +371,7 @@ fn cmd_infer(args: &[String]) -> ExitCode {
         .unwrap_or_else(|| "Hello".into());
 
     println!("stratum infer (storage-to-compute runtime)");
-    let mut rt = match architectures::llama::LlamaRuntime::open(&path) {
+    let mut rt = match open_runtime(&path, usize::MAX, args) {
         Ok(rt) => rt,
         Err(e) => {
             eprintln!("model: {e}");
@@ -375,6 +398,9 @@ fn cmd_infer(args: &[String]) -> ExitCode {
     println!("{out}");
     println!();
     println!("  {max_tokens} tokens requested in {elapsed:.3}s");
+    for line in rt.counters.to_string().lines() {
+        println!("  {line}");
+    }
     ExitCode::SUCCESS
 }
 
