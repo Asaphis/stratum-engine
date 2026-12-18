@@ -1,0 +1,791 @@
+//! The llama model family on the storage-to-compute runtime.
+//!
+//! This is the first real model graph driven entirely through the new
+//! architecture: every weight matvec goes planner → pool lease → ranged read
+//! → compute endpoint → release, exactly as the synthetic slice proved, and
+//! the graph itself only orchestrates. Norms and biases are read whole
+//! through the same source; the KV cache lives under its own explicit
+//! allocation, bounded by the model's context length.
+
+use crate::buffer_pool::BufferPool;
+use crate::executor::{run_matvec, MatVecEndpoint, SliceError};
+use crate::gguf::Gguf;
+use crate::math;
+use crate::planner::Planner;
+use crate::storage::gguf::{AdapterError, GgufModelSource};
+use crate::tokenizer::Tokenizer;
+use std::io;
+use std::path::Path;
+
+/// Geometry read from the model's metadata.
+#[derive(Clone, Copy, Debug)]
+pub struct LlamaConfig {
+    pub layers: usize,
+    pub n_embd: usize,
+    pub n_heads: usize,
+    pub n_kv_heads: usize,
+    pub head_dim: usize,
+    pub ffn: usize,
+    pub rope_dim: usize,
+    pub rope_base: f32,
+    pub rms_eps: f32,
+    pub context: usize,
+    pub vocab: usize,
+}
+
+impl LlamaConfig {
+    fn from_gguf(g: &Gguf) -> io::Result<Self> {
+        let need = |key: &str| -> io::Result<usize> {
+            g.meta_u64(key)
+                .map(|v| v as usize)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("missing {key}")))
+        };
+        let n_embd = need("llama.embedding_length")?;
+        let n_heads = need("llama.attention.head_count")?;
+        let n_kv_heads = need("llama.attention.head_count_kv")?;
+        if n_heads == 0 || n_heads % n_kv_heads != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("head_count {n_heads} is not a multiple of head_count_kv {n_kv_heads}"),
+            ));
+        }
+        Ok(Self {
+            layers: need("llama.block_count")?,
+            n_embd,
+            n_heads,
+            n_kv_heads,
+            head_dim: n_embd / n_heads,
+            ffn: need("llama.feed_forward_length")?,
+            rope_dim: need("llama.rope.dimension_count")?,
+            rope_base: g.meta_f32("llama.rope.freq_base").unwrap_or(10_000.0),
+            rms_eps: g
+                .meta_f32("llama.attention.layer_norm_rms_epsilon")
+                .unwrap_or(1e-5),
+            context: need("llama.context_length")?,
+            vocab: g
+                .meta_array("tokenizer.ggml.tokens")
+                .map(|a| a.len())
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "missing tokenizer.ggml.tokens")
+                })?,
+        })
+    }
+
+    pub fn kv_dim(&self) -> usize {
+        self.n_kv_heads * self.head_dim
+    }
+}
+
+/// Why running the model failed.
+#[derive(Debug)]
+pub enum InferenceError {
+    Storage(SliceError),
+    Adapter(AdapterError),
+    Io(io::Error),
+    /// The graph hit a state the model file does not support.
+    Unsupported(String),
+}
+
+impl std::fmt::Display for InferenceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Storage(e) => write!(f, "inference storage: {e}"),
+            Self::Adapter(e) => write!(f, "inference adapter: {e}"),
+            Self::Io(e) => write!(f, "inference io: {e}"),
+            Self::Unsupported(why) => write!(f, "unsupported: {why}"),
+        }
+    }
+}
+
+impl std::error::Error for InferenceError {}
+
+impl From<SliceError> for InferenceError {
+    fn from(e: SliceError) -> Self {
+        Self::Storage(e)
+    }
+}
+
+impl From<AdapterError> for InferenceError {
+    fn from(e: AdapterError) -> Self {
+        Self::Adapter(e)
+    }
+}
+
+impl From<io::Error> for InferenceError {
+    fn from(e: io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+#[inline]
+fn silu(x: f32) -> f32 {
+    x / (1.0 + (-x).exp())
+}
+
+/// A llama model ready to run through the planned, pooled path.
+pub struct LlamaRuntime {
+    model: GgufModelSource,
+    pub tokenizer: Tokenizer,
+    pub cfg: LlamaConfig,
+    pool: BufferPool,
+    planner: Planner,
+    /// Per layer: key and value slots, each `pos * kv_dim` f32, allocated
+    /// once at open to the model's context length.
+    kv_cache: Vec<KvLayer>,
+}
+
+struct KvLayer {
+    k: Vec<f32>,
+    v: Vec<f32>,
+}
+
+impl LlamaRuntime {
+    /// Open a model: parse metadata once, allocate the working set once.
+    pub fn open(path: &Path) -> Result<Self, InferenceError> {
+        let gguf = Gguf::open(path)?;
+        let cfg = LlamaConfig::from_gguf(&gguf)?;
+        let tokenizer = Tokenizer::from_gguf(path)?;
+        drop(gguf);
+        let model = GgufModelSource::open(path)?;
+
+        let kv_dim = cfg.kv_dim();
+        let kv_cache = (0..cfg.layers)
+            .map(|_| KvLayer {
+                k: vec![0f32; cfg.context * kv_dim],
+                v: vec![0f32; cfg.context * kv_dim],
+            })
+            .collect();
+        Ok(Self {
+            model,
+            tokenizer,
+            cfg,
+            pool: BufferPool::new(2, 4096)
+                .map_err(|e| InferenceError::Unsupported(format!("buffer pool: {e}")))?,
+            planner: Planner::new(4096),
+            kv_cache,
+        })
+    }
+
+    fn matvec(&mut self, name: &str, x: &[f32]) -> Result<Vec<f32>, InferenceError> {
+        let meta = self.model.tensor_meta(name)?;
+        run_matvec(
+            self.model.source(),
+            &mut self.planner,
+            &self.pool,
+            &MatVecEndpoint,
+            &meta,
+            x,
+        )
+        .map_err(InferenceError::from)
+    }
+
+    /// Read one whole 1-D tensor (a norm or bias) as f32.
+    fn vector(&self, name: &str) -> Result<Vec<f32>, InferenceError> {
+        let meta = self
+            .model
+            .tensor_info(name)
+            .ok_or_else(|| AdapterError::UnknownTensor(name.to_string()))?;
+        if meta.dtype != crate::gguf::TensorType::F32 {
+            return Err(InferenceError::Unsupported(format!(
+                "{name} is not stored as F32"
+            )));
+        }
+        let mut bytes = vec![0u8; meta.n_bytes as usize];
+        self.model
+            .source()
+            .read_exact_at(meta.offset, &mut bytes)
+            .map_err(SliceError::Storage)?;
+        Ok(bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect())
+    }
+
+    fn embedding(&self, token: usize) -> Result<Vec<f32>, InferenceError> {
+        let meta = self
+            .model
+            .tensor_info("token_embd.weight")
+            .ok_or_else(|| AdapterError::UnknownTensor("token_embd.weight".into()))?;
+        if meta.dtype != crate::gguf::TensorType::F32 {
+            return Err(InferenceError::Unsupported(
+                "token_embd.weight is not stored as F32".into(),
+            ));
+        }
+        let n_embd = self.cfg.n_embd;
+        if token >= meta.dims[1] as usize {
+            return Err(InferenceError::Unsupported(format!(
+                "token id {token} outside the embedding table"
+            )));
+        }
+        let row_bytes = (n_embd * 4) as u64;
+        let mut bytes = vec![0u8; n_embd * 4];
+        self.model
+            .source()
+            .read_exact_at(meta.offset + token as u64 * row_bytes, &mut bytes)
+            .map_err(SliceError::Storage)?;
+        Ok(bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect())
+    }
+
+    /// One decode step: token and position in, logits out.
+    ///
+    /// The KV cache is written at `pos`; positions must advance one at a
+    /// time from zero, which is the single-request contract until the
+    /// scheduler milestone.
+    pub fn forward(&mut self, token: usize, pos: usize) -> Result<Vec<f32>, InferenceError> {
+        let cfg = self.cfg;
+        if pos >= cfg.context {
+            return Err(InferenceError::Unsupported(format!(
+                "position {pos} past the model context of {}",
+                cfg.context
+            )));
+        }
+        let mut x = self.embedding(token)?;
+        let kv_dim = cfg.kv_dim();
+        let group = cfg.n_heads / cfg.n_kv_heads;
+
+        for layer in 0..cfg.layers {
+            let mut h = x.clone();
+            {
+                let w = self.vector(&format!("blk.{layer}.attn_norm.weight"))?;
+                math::rms_norm(&mut h, &w, cfg.rms_eps);
+            }
+
+            let mut q = self.matvec(&format!("blk.{layer}.attn_q.weight"), &h)?;
+            let mut k = self.matvec(&format!("blk.{layer}.attn_k.weight"), &h)?;
+            let v = self.matvec(&format!("blk.{layer}.attn_v.weight"), &h)?;
+
+            for head in 0..cfg.n_heads {
+                math::rope(
+                    &mut q[head * cfg.head_dim..(head + 1) * cfg.head_dim],
+                    pos,
+                    cfg.rope_dim,
+                    cfg.rope_base,
+                );
+            }
+            for head in 0..cfg.n_kv_heads {
+                math::rope(
+                    &mut k[head * cfg.head_dim..(head + 1) * cfg.head_dim],
+                    pos,
+                    cfg.rope_dim,
+                    cfg.rope_base,
+                );
+            }
+
+            {
+                let cache = &mut self.kv_cache[layer];
+                cache.k[pos * kv_dim..(pos + 1) * kv_dim].copy_from_slice(&k);
+                cache.v[pos * kv_dim..(pos + 1) * kv_dim].copy_from_slice(&v);
+            }
+            let cache = &self.kv_cache[layer];
+            let (kv_k, kv_v) = (&cache.k, &cache.v);
+
+            let mut attn = vec![0f32; cfg.n_embd];
+            for head in 0..cfg.n_heads {
+                let kv_head = head / group;
+                let qh = &q[head * cfg.head_dim..(head + 1) * cfg.head_dim];
+                let mut scores = Vec::with_capacity(pos + 1);
+                for p in 0..=pos {
+                    let kh = &kv_k[p * kv_dim + kv_head * cfg.head_dim..][..cfg.head_dim];
+                    let mut dot = 0f32;
+                    for (a, b) in qh.iter().zip(kh.iter()) {
+                        dot += a * b;
+                    }
+                    scores.push(dot / (cfg.head_dim as f32).sqrt());
+                }
+                math::softmax(&mut scores, 1.0);
+                for (p, s) in scores.iter().enumerate() {
+                    let vh = &kv_v[p * kv_dim + kv_head * cfg.head_dim..][..cfg.head_dim];
+                    for (o, vi) in attn[head * cfg.head_dim..(head + 1) * cfg.head_dim]
+                        .iter_mut()
+                        .zip(vh.iter())
+                    {
+                        *o += s * vi;
+                    }
+                }
+            }
+
+            let attn_out = self.matvec(&format!("blk.{layer}.attn_output.weight"), &attn)?;
+            for (xi, ai) in x.iter_mut().zip(attn_out.iter()) {
+                *xi += ai;
+            }
+
+            let mut h2 = x.clone();
+            {
+                let w = self.vector(&format!("blk.{layer}.ffn_norm.weight"))?;
+                math::rms_norm(&mut h2, &w, cfg.rms_eps);
+            }
+            let gate = self.matvec(&format!("blk.{layer}.ffn_gate.weight"), &h2)?;
+            let up = self.matvec(&format!("blk.{layer}.ffn_up.weight"), &h2)?;
+            let act: Vec<f32> = gate
+                .iter()
+                .zip(up.iter())
+                .map(|(g, u)| silu(*g) * u)
+                .collect();
+            let down = self.matvec(&format!("blk.{layer}.ffn_down.weight"), &act)?;
+            for (xi, di) in x.iter_mut().zip(down.iter()) {
+                *xi += di;
+            }
+        }
+
+        let mut h = x;
+        {
+            let w = self.vector("output_norm.weight")?;
+            math::rms_norm(&mut h, &w, cfg.rms_eps);
+        }
+        self.matvec("output.weight", &h)
+    }
+
+    /// Greedy generation from encoded prompt ids; returns the new token ids.
+    pub fn generate_ids(
+        &mut self,
+        prompt: &[usize],
+        max_tokens: usize,
+    ) -> Result<Vec<usize>, InferenceError> {
+        let mut out = Vec::new();
+        let mut logits: Option<Vec<f32>> = None;
+        for (i, &t) in prompt.iter().enumerate() {
+            logits = Some(self.forward(t, i)?);
+        }
+        let eos = self.tokenizer.eos();
+        for _ in 0..max_tokens {
+            let current = logits.as_deref().ok_or_else(|| {
+                InferenceError::Unsupported("empty prompt: nothing to condition on".into())
+            })?;
+            let next = current
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+                .map(|(i, _)| i)
+                .unwrap();
+            if Some(next) == eos {
+                break;
+            }
+            out.push(next);
+            logits = Some(self.forward(next, prompt.len() + out.len() - 1)?);
+        }
+        Ok(out)
+    }
+
+    /// Encode, generate, decode: the engine's user-visible behaviour.
+    pub fn generate(&mut self, prompt: &str, max_tokens: usize) -> Result<String, InferenceError> {
+        let mut ids = Vec::new();
+        if let Some(bos) = self.tokenizer.bos() {
+            ids.push(bos);
+        }
+        ids.extend(self.tokenizer.encode(prompt));
+        let new = self.generate_ids(&ids, max_tokens)?;
+        Ok(self.tokenizer.decode(&new))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::fs::File;
+    use std::io::Write;
+
+    const N_EMBD: usize = 16;
+    const N_HEADS: usize = 4;
+    const N_KV: usize = 2;
+    const HEAD_DIM: usize = 4;
+    const FFN: usize = 24;
+    const LAYERS: usize = 2;
+    const VOCAB: usize = 12;
+    const CONTEXT: usize = 16;
+
+    /// Deterministic pseudo-random weights in [-0.25, 0.25).
+    fn weights(seed: u64, n: usize) -> Vec<f32> {
+        (0..n)
+            .map(|i| {
+                let h = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(i as u64)
+                    .wrapping_mul(2862933555777941757);
+                ((h >> 33) % 2000) as f32 / 4000.0 - 0.25
+            })
+            .collect()
+    }
+
+    fn tensor_set() -> Vec<(String, Vec<u64>, Vec<f32>)> {
+        let mut t: Vec<(String, Vec<u64>, Vec<f32>)> = Vec::new();
+        t.push(("token_embd.weight".into(), vec![N_EMBD as u64, VOCAB as u64], weights(1, N_EMBD * VOCAB)));
+        t.push(("output_norm.weight".into(), vec![N_EMBD as u64], weights(2, N_EMBD)));
+        t.push(("output.weight".into(), vec![N_EMBD as u64, VOCAB as u64], weights(3, N_EMBD * VOCAB)));
+        for l in 0..LAYERS {
+            let seed = 100 + l as u64 * 10;
+            t.push((format!("blk.{l}.attn_q.weight"), vec![N_EMBD as u64, N_EMBD as u64], weights(seed, N_EMBD * N_EMBD)));
+            t.push((format!("blk.{l}.attn_k.weight"), vec![N_EMBD as u64, (N_KV * HEAD_DIM) as u64], weights(seed + 1, N_EMBD * N_KV * HEAD_DIM)));
+            t.push((format!("blk.{l}.attn_v.weight"), vec![N_EMBD as u64, (N_KV * HEAD_DIM) as u64], weights(seed + 2, N_EMBD * N_KV * HEAD_DIM)));
+            t.push((format!("blk.{l}.attn_output.weight"), vec![N_EMBD as u64, N_EMBD as u64], weights(seed + 3, N_EMBD * N_EMBD)));
+            t.push((format!("blk.{l}.attn_norm.weight"), vec![N_EMBD as u64], weights(seed + 4, N_EMBD)));
+            t.push((format!("blk.{l}.ffn_gate.weight"), vec![N_EMBD as u64, FFN as u64], weights(seed + 5, N_EMBD * FFN)));
+            t.push((format!("blk.{l}.ffn_down.weight"), vec![FFN as u64, N_EMBD as u64], weights(seed + 6, FFN * N_EMBD)));
+            t.push((format!("blk.{l}.ffn_up.weight"), vec![N_EMBD as u64, FFN as u64], weights(seed + 7, N_EMBD * FFN)));
+            t.push((format!("blk.{l}.ffn_norm.weight"), vec![N_EMBD as u64], weights(seed + 8, N_EMBD)));
+        }
+        t
+    }
+
+    fn write_llama_gguf(path: &std::path::Path) -> HashMap<String, Vec<f32>> {
+        let tensors = tensor_set();
+        let mut by_name: HashMap<String, Vec<f32>> = tensors
+            .iter()
+            .map(|(n, _, d)| (n.clone(), d.clone()))
+            .collect();
+
+        let mut out: Vec<u8> = Vec::new();
+        fn kv(out: &mut Vec<u8>, k: &str, v: &[u8]) {
+            out.extend_from_slice(&(k.len() as u64).to_le_bytes());
+            out.extend_from_slice(k.as_bytes());
+            out.extend_from_slice(v);
+        }
+        let u32kv = |v: u32| {
+            let mut b = 4u32.to_le_bytes().to_vec();
+            b.extend_from_slice(&v.to_le_bytes());
+            b
+        };
+        let f32kv = |v: f32| {
+            let mut b = 6u32.to_le_bytes().to_vec();
+            b.extend_from_slice(&v.to_le_bytes());
+            b
+        };
+        let boolkv = |v: bool| {
+            let mut b = 7u32.to_le_bytes().to_vec();
+            b.push(v as u8);
+            b
+        };
+        let str_arr = |items: &[&str]| {
+            let mut b = 9u32.to_le_bytes().to_vec();
+            b.extend_from_slice(&8u32.to_le_bytes());
+            b.extend_from_slice(&(items.len() as u64).to_le_bytes());
+            for s in items {
+                b.extend_from_slice(&(s.len() as u64).to_le_bytes());
+                b.extend_from_slice(s.as_bytes());
+            }
+            b
+        };
+        let f32_arr = |items: &[f32]| {
+            let mut b = 9u32.to_le_bytes().to_vec();
+            b.extend_from_slice(&6u32.to_le_bytes());
+            b.extend_from_slice(&(items.len() as u64).to_le_bytes());
+            for v in items {
+                b.extend_from_slice(&v.to_le_bytes());
+            }
+            b
+        };
+        let i32_arr = |items: &[i32]| {
+            let mut b = 9u32.to_le_bytes().to_vec();
+            b.extend_from_slice(&5u32.to_le_bytes());
+            b.extend_from_slice(&(items.len() as u64).to_le_bytes());
+            for v in items {
+                b.extend_from_slice(&v.to_le_bytes());
+            }
+            b
+        };
+
+        out.extend_from_slice(b"GGUF");
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+
+        let kv_count_offset = out.len();
+        out.extend_from_slice(&0u64.to_le_bytes());
+        let mut kv_n: u64 = 0;
+        kv(&mut out, "general.architecture", &{
+            let mut b = 8u32.to_le_bytes().to_vec();
+            b.extend_from_slice(&("llama".len() as u64).to_le_bytes());
+            b.extend_from_slice(b"llama");
+            b
+        });
+        kv_n += 1;
+        for (k, v) in [
+            ("llama.block_count", u32kv(LAYERS as u32)),
+            ("llama.embedding_length", u32kv(N_EMBD as u32)),
+            ("llama.attention.head_count", u32kv(N_HEADS as u32)),
+            ("llama.attention.head_count_kv", u32kv(N_KV as u32)),
+            ("llama.feed_forward_length", u32kv(FFN as u32)),
+            ("llama.rope.dimension_count", u32kv(HEAD_DIM as u32)),
+            ("llama.context_length", u32kv(CONTEXT as u32)),
+            ("llama.attention.layer_norm_rms_epsilon", f32kv(1e-5)),
+            ("llama.rope.freq_base", f32kv(10_000.0)),
+            ("tokenizer.ggml.bos_token_id", u32kv(2)),
+            ("tokenizer.ggml.eos_token_id", u32kv(1)),
+            ("tokenizer.ggml.add_space_prefix", boolkv(false)),
+        ] {
+            kv(&mut out, k, &v);
+            kv_n += 1;
+        }
+        let pieces: Vec<String> = (0..VOCAB).map(|i| format!("tok{i}")).collect();
+        let piece_refs: Vec<&str> = pieces.iter().map(|s| s.as_str()).collect();
+        kv(&mut out, "tokenizer.ggml.tokens", &str_arr(&piece_refs));
+        kv_n += 1;
+        kv(
+            &mut out,
+            "tokenizer.ggml.scores",
+            &f32_arr(&vec![0.0; VOCAB]),
+        );
+        kv_n += 1;
+        kv(&mut out, "tokenizer.ggml.token_type", &i32_arr(&vec![1; VOCAB]));
+        kv_n += 1;
+        out[kv_count_offset..kv_count_offset + 8].copy_from_slice(&kv_n.to_le_bytes());
+
+        let mut rel = 0u64;
+        for (name, dims, _data) in &tensors {
+            let elements: u64 = dims.iter().product();
+            let bytes = elements * 4;
+            out.extend_from_slice(&(name.len() as u64).to_le_bytes());
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+            for d in dims {
+                out.extend_from_slice(&d.to_le_bytes());
+            }
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&rel.to_le_bytes());
+            rel += bytes;
+        }
+
+        let cursor = out.len() as u64;
+        let data_offset = cursor.div_ceil(32) * 32;
+        out.extend(std::iter::repeat(0u8).take((data_offset - cursor) as usize));
+
+        for (_name, _dims, data) in &tensors {
+            for v in data {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+
+        let mut f = File::create(path).unwrap();
+        f.write_all(&out).unwrap();
+        f.sync_all().unwrap();
+        by_name
+    }
+
+    /// An independent f64 forward pass over the in-memory weights: the
+    /// correctness reference. Written from the llama definition, not from
+    /// the runtime, so agreement is evidence, not tautology.
+    fn reference_logits(w: &HashMap<String, Vec<f32>>, tokens: &[usize]) -> Vec<f64> {
+        fn rms(x: &mut Vec<f64>, wv: &[f32], eps: f32) {
+            let ss: f64 = x.iter().map(|v| v * v).sum();
+            let scale = 1.0 / (ss / x.len() as f64 + eps as f64).sqrt();
+            for (v, g) in x.iter_mut().zip(wv.iter()) {
+                *v *= scale * *g as f64;
+            }
+        }
+        fn rope(head: &mut [f64], pos: usize, n_rot: usize, base: f64) {
+            let half = n_rot / 2;
+            for i in 0..half {
+                let theta = pos as f64 * base.powf(-(2.0 * i as f64) / n_rot as f64);
+                let (s, c) = theta.sin_cos();
+                let a = head[i];
+                let b = head[i + half];
+                head[i] = a * c - b * s;
+                head[i + half] = a * s + b * c;
+            }
+        }
+        fn mv(wv: &[f32], x: &[f64], rows: usize, cols: usize) -> Vec<f64> {
+            (0..rows)
+                .map(|r| {
+                    (0..cols)
+                        .map(|c| wv[r * cols + c] as f64 * x[c])
+                        .sum::<f64>()
+                })
+                .collect()
+        }
+
+        let layers = LAYERS;
+        let kv_dim = N_KV * HEAD_DIM;
+        let group = N_HEADS / N_KV;
+        let mut kv: Vec<Vec<Vec<f64>>> = (0..layers)
+            .map(|_| (0..CONTEXT).map(|_| vec![0.0; kv_dim * 2]).collect::<Vec<_>>())
+            .collect();
+        let mut x: Vec<f64> = vec![0.0; N_EMBD];
+        let mut logits = vec![0.0; VOCAB];
+
+        for (pos, &tok) in tokens.iter().enumerate() {
+            let emb = &w["token_embd.weight"];
+            for i in 0..N_EMBD {
+                x[i] = emb[tok * N_EMBD + i] as f64;
+            }
+            for l in 0..layers {
+                let g = |n: &str| w[&format!("blk.{l}.{n}")].clone();
+                let mut h = x.clone();
+                rms(&mut h, &g("attn_norm.weight"), 1e-5);
+                let q = mv(&g("attn_q.weight"), &h, N_EMBD, N_EMBD);
+                let mut q = q;
+                let mut k = mv(&g("attn_k.weight"), &h, kv_dim, N_EMBD);
+                let v = mv(&g("attn_v.weight"), &h, kv_dim, N_EMBD);
+                for head in 0..N_HEADS {
+                    rope(&mut q[head * HEAD_DIM..(head + 1) * HEAD_DIM], pos, HEAD_DIM, 10_000.0);
+                }
+                for head in 0..N_KV {
+                    rope(&mut k[head * HEAD_DIM..(head + 1) * HEAD_DIM], pos, HEAD_DIM, 10_000.0);
+                }
+                for head in 0..N_KV {
+                    kv[l][pos][head * HEAD_DIM..(head + 1) * HEAD_DIM].copy_from_slice(&k[head * HEAD_DIM..(head + 1) * HEAD_DIM]);
+                    kv[l][pos][kv_dim + head * HEAD_DIM..kv_dim + (head + 1) * HEAD_DIM]
+                        .copy_from_slice(&v[head * HEAD_DIM..(head + 1) * HEAD_DIM]);
+                }
+                let mut attn = vec![0.0; N_EMBD];
+                for head in 0..N_HEADS {
+                    let kv_head = head / group;
+                    let qh = &q[head * HEAD_DIM..(head + 1) * HEAD_DIM];
+                    let mut scores: Vec<f64> = (0..=pos)
+                        .map(|p| {
+                            let kh = &kv[l][p][kv_head * HEAD_DIM..(kv_head + 1) * HEAD_DIM];
+                            qh.iter().zip(kh.iter()).map(|(a, b)| a * b).sum::<f64>()
+                                / (HEAD_DIM as f64).sqrt()
+                        })
+                        .collect();
+                    let mx = scores.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+                    let sum: f64 = scores.iter().map(|s| (s - mx).exp()).sum();
+                    for s in scores.iter_mut() {
+                        *s = (*s - mx).exp() / sum;
+                    }
+                    for (p, s) in scores.iter().enumerate() {
+                        let vh = &kv[l][p][kv_dim + kv_head * HEAD_DIM..kv_dim + (kv_head + 1) * HEAD_DIM];
+                        for (o, vi) in attn[head * HEAD_DIM..(head + 1) * HEAD_DIM]
+                            .iter_mut()
+                            .zip(vh.iter())
+                        {
+                            *o += s * vi;
+                        }
+                    }
+                }
+                let attn_out = mv(&g("attn_output.weight"), &attn, N_EMBD, N_EMBD);
+                for (xi, ai) in x.iter_mut().zip(attn_out.iter()) {
+                    *xi += ai;
+                }
+                let mut h2 = x.clone();
+                rms(&mut h2, &g("ffn_norm.weight"), 1e-5);
+                let gate = mv(&g("ffn_gate.weight"), &h2, FFN, N_EMBD);
+                let up = mv(&g("ffn_up.weight"), &h2, FFN, N_EMBD);
+                let act: Vec<f64> = gate
+                    .iter()
+                    .zip(up.iter())
+                    .map(|(a, b)| a / (1.0 + (-a).exp()) * b)
+                    .collect();
+                let down = mv(&g("ffn_down.weight"), &act, N_EMBD, FFN);
+                for (xi, di) in x.iter_mut().zip(down.iter()) {
+                    *xi += di;
+                }
+            }
+            let mut h = x.clone();
+            rms(&mut h, &w["output_norm.weight"], 1e-5);
+            logits = mv(&w["output.weight"], &h, VOCAB, N_EMBD);
+        }
+        logits
+    }
+
+    fn open_synthetic(tag: &str) -> (std::path::PathBuf, LlamaRuntime, HashMap<String, Vec<f32>>) {
+        let p = temp_path(tag);
+        let w = write_llama_gguf(&p);
+        let rt = LlamaRuntime::open(&p).unwrap();
+        (p, rt, w)
+    }
+
+    fn temp_path(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::var_os("STRATUM_TEST_DIR")
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                std::env::current_exe()
+                    .ok()
+                    .and_then(|p| p.parent().map(std::path::PathBuf::from))
+            })
+            .unwrap_or_else(std::env::temp_dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut p = dir;
+        p.push(format!("stratum-llama-{}-{}.gguf", std::process::id(), tag));
+        p
+    }
+
+    #[test]
+    fn config_matches_the_written_model() {
+        let (p, rt, _w) = open_synthetic("cfg");
+        assert_eq!(rt.cfg.layers, LAYERS);
+        assert_eq!(rt.cfg.n_embd, N_EMBD);
+        assert_eq!(rt.cfg.n_heads, N_HEADS);
+        assert_eq!(rt.cfg.kv_dim(), N_KV * HEAD_DIM);
+        assert_eq!(rt.cfg.vocab, VOCAB);
+        std::fs::remove_file(p).ok();
+    }
+
+    #[test]
+    fn logits_match_the_independent_reference() {
+        let (p, mut rt, w) = open_synthetic("logits");
+        let tokens = vec![3usize, 7, 1, 11];
+        let mut last = vec![0f32; VOCAB];
+        for (i, &t) in tokens.iter().enumerate() {
+            last = rt.forward(t, i).unwrap();
+        }
+        let expected = reference_logits(&w, &tokens);
+        for (a, b) in last.iter().zip(expected.iter()) {
+            assert!(
+                ((*a as f64) - b).abs() < 5e-3,
+                "logit {a} vs reference {b}"
+            );
+        }
+        let argmax_rt = last
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+            .unwrap()
+            .0;
+        let argmax_ref = expected
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+            .unwrap()
+            .0;
+        assert_eq!(argmax_rt, argmax_ref);
+        std::fs::remove_file(p).ok();
+    }
+
+    #[test]
+    fn positions_advance_across_calls_with_kv_state() {
+        let (p, mut rt, w) = open_synthetic("kv");
+        rt.forward(5, 0).unwrap();
+        rt.forward(6, 1).unwrap();
+        let two = rt.forward(7, 2).unwrap();
+        let expected = reference_logits(&w, &[5, 6, 7]);
+        for (a, b) in two.iter().zip(expected.iter()) {
+            assert!(((*a as f64) - b).abs() < 5e-3);
+        }
+        std::fs::remove_file(p).ok();
+    }
+
+    #[test]
+    fn greedy_generation_is_deterministic_and_in_vocabulary() {
+        let (p, mut rt, _w) = open_synthetic("gen");
+        let ids = rt.tokenizer.encode("tok3 tok7");
+        let out = rt.generate_ids(&ids, 8).unwrap();
+        assert!(!out.is_empty());
+        assert!(out.iter().all(|&t| t < VOCAB));
+        let again = {
+            let (p2, mut rt2, _w2) = open_synthetic("gen2");
+            let r = rt2.generate_ids(&rt2.tokenizer.encode("tok3 tok7"), 8).unwrap();
+            std::fs::remove_file(p2).ok();
+            r
+        };
+        assert_eq!(out, again, "greedy decode must be deterministic");
+        std::fs::remove_file(p).ok();
+    }
+
+    #[test]
+    fn decode_turns_ids_into_pieces() {
+        let (p, mut rt, _w) = open_synthetic("dec");
+        let s = rt.tokenizer.decode(&[3, 4]);
+        assert_eq!(s, "tok3tok4");
+        std::fs::remove_file(p).ok();
+    }
+
+    #[test]
+    fn position_past_context_is_rejected() {
+        let (p, mut rt, _w) = open_synthetic("ctx");
+        let err = rt.forward(1, CONTEXT).unwrap_err();
+        assert!(matches!(err, InferenceError::Unsupported(_)));
+        std::fs::remove_file(p).ok();
+    }
+}

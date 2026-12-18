@@ -5,6 +5,7 @@
 //! read, so the design goal is to minimise bytes read per token and to keep
 //! compute and I/O overlapped so neither waits.
 
+mod architectures;
 mod bench;
 #[allow(dead_code)]
 mod buffer_pool;
@@ -42,6 +43,8 @@ COMMANDS:
     layers   Show per-layer tensor layout, KV heads and attention pattern.
     stream   Stream every layer with a prefetching reader and report overlap.
     generate Run the forward pass and generate tokens from a prompt.
+    infer    Generate with the storage-to-compute runtime (planner, pool,
+             leased buffers, ranged weight reads) on a llama-family GGUF.
     tiers    Show how a RAM budget splits the model into pinned and streamed
              weights, and the resulting cost per token. Plans only.
 
@@ -50,7 +53,7 @@ OPTIONS:
     --block <n>   Read size in bytes, rounded to 4096 (default 8388608)
     --ram <n>     Bytes of weights to pin in RAM (default 0, stream all)
     --budget <n>  RAM budget in GiB for `tiers` (default 12)
-    --prompt <s>  Text to send to `generate` (default: Hello)
+    --prompt <s>  Text to send to `generate`/`infer` (default: Hello)
     --raw         `generate`: skip the chat template, encode the text as-is
 ";
 
@@ -69,6 +72,7 @@ fn main() -> ExitCode {
         "layers" => cmd_layers(&args[1..]),
         "stream" => cmd_stream(&args[1..]),
         "generate" => cmd_generate(&args[1..]),
+        "infer" => cmd_infer(&args[1..]),
         "tiers" => cmd_tiers(&args[1..]),
         other => {
             eprintln!("unknown command: {other}\n\n{USAGE}");
@@ -127,6 +131,50 @@ fn cmd_bench(args: &[String]) -> ExitCode {
 
 /// Stream every layer once with a prefetching reader and report overlap.
 /// This is the measurement that tells us whether the architecture holds.
+fn cmd_infer(args: &[String]) -> ExitCode {
+    let Some(path) = args.first() else {
+        eprintln!("infer needs a model path\n\n{USAGE}");
+        return ExitCode::from(2);
+    };
+    let path = PathBuf::from(path);
+    let max_tokens = flag(args, "--tokens", 32) as usize;
+    let prompt = args
+        .windows(2)
+        .find(|w| w[0] == "--prompt")
+        .map(|w| w[1].clone())
+        .unwrap_or_else(|| "Hello".into());
+
+    println!("stratum infer (storage-to-compute runtime)");
+    let mut rt = match architectures::llama::LlamaRuntime::open(&path) {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("model: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let cfg = rt.cfg;
+    println!(
+        "  model     {} layers, {} embd, {} heads ({} kv), ctx {}",
+        cfg.layers, cfg.n_embd, cfg.n_heads, cfg.n_kv_heads, cfg.context
+    );
+    println!("  prompt    {prompt:?}");
+    println!();
+
+    let start = std::time::Instant::now();
+    let out = match rt.generate(&prompt, max_tokens) {
+        Ok(out) => out,
+        Err(e) => {
+            eprintln!("inference failed: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let elapsed = start.elapsed().as_secs_f64();
+    println!("{out}");
+    println!();
+    println!("  {max_tokens} tokens requested in {elapsed:.3}s");
+    ExitCode::SUCCESS
+}
+
 fn cmd_generate(args: &[String]) -> ExitCode {
     let Some(path) = args.first() else { eprintln!("generate needs a model path"); return ExitCode::from(2); };
     let path = PathBuf::from(path);

@@ -65,6 +65,11 @@ impl GgufModelSource {
         &self.source
     }
 
+    /// One entry from the parsed tensor table.
+    pub fn tensor_info(&self, name: &str) -> Option<&TensorInfo> {
+        self.gguf.tensor(name)
+    }
+
     pub fn tensor_count(&self) -> usize {
         self.gguf.tensors.len()
     }
