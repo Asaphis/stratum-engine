@@ -11,6 +11,7 @@
 //! the shape every later model operation must follow, proven here with
 //! synthetic tensors against an independent reference.
 
+use crate::accounting::MatVecStats;
 use crate::buffer_pool::BufferPool;
 use crate::math;
 use crate::planner::{OpKind, PlanError, Planner, PlannedOp, TensorMeta};
@@ -188,20 +189,43 @@ pub fn run_matvec(
     tensor: &TensorMeta,
     input: &[f32],
 ) -> Result<Vec<f32>, SliceError> {
+    run_matvec_stats(source, planner, pool, endpoint, tensor, input).map(|(out, _)| out)
+}
+
+/// The same matvec, reporting what the planned path did: tiles, bytes read,
+/// time in storage, time in compute. Timing covers only the reads and the
+/// endpoint calls, not planning or allocation.
+pub fn run_matvec_stats(
+    source: &dyn WeightSource,
+    planner: &mut Planner,
+    pool: &BufferPool,
+    endpoint: &dyn ExecutionEndpoint,
+    tensor: &TensorMeta,
+    input: &[f32],
+) -> Result<(Vec<f32>, MatVecStats), SliceError> {
     let op = planner.plan_matvec(tensor, source.len()?)?;
     let mut acc = vec![0f32; op.output_elements as usize];
+    let mut stats = MatVecStats {
+        tiles: op.tiles.len() as u64,
+        ..MatVecStats::default()
+    };
     for tile in &op.tiles {
         let mut lease = pool.acquire();
+        let t_read = std::time::Instant::now();
         source
             .read_exact_at(tile.range.offset, lease.as_mut_slice(tile.range.len as usize))
             .map_err(SliceError::Storage)?;
+        stats.storage_us += t_read.elapsed().as_micros() as u64;
         let bytes = lease.as_slice(tile.range.len as usize).to_vec();
+        let t_compute = std::time::Instant::now();
         endpoint
             .execute(&op, tile, &bytes, input, &mut acc)
             .map_err(SliceError::Compute)?;
+        stats.compute_us += t_compute.elapsed().as_micros() as u64;
         drop(lease);
     }
-    Ok(acc)
+    stats.bytes_read = op.tiles.iter().map(|t| t.range.len).sum();
+    Ok((acc, stats))
 }
 
 #[cfg(test)]
@@ -468,5 +492,19 @@ mod tests {
             .execute(&op, &tile, &[0u8; 2], &[0f32; 1], &mut [0f32; 1])
             .unwrap_err();
         assert_eq!(err, ComputeError::PartialElement);
+    }
+    #[test]
+    fn stats_report_what_a_matvec_did() {
+        let (meta, bytes, _values) = f32_weights(8, 16);
+        let src = OwnedBytes(bytes);
+        let mut planner = Planner::new(4096);
+        let pool = BufferPool::new(2, 4096).unwrap();
+        let input: Vec<f32> = (0..16).map(|i| (i as f32) * 0.5).collect();
+        let (plain_out, stats) = run_matvec_stats(&src, &mut planner, &pool, &MatVecEndpoint, &meta, &input).unwrap();
+        let ref_out = run_matvec(&src, &mut planner, &pool, &MatVecEndpoint, &meta, &input).unwrap();
+        assert_eq!(plain_out, ref_out);
+        assert!(stats.tiles >= 1);
+        assert_eq!(stats.bytes_read, (8 * 16 * 4) as u64);
+        assert!(stats.storage_us <= u64::MAX);
     }
 }

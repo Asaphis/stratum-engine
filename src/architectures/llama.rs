@@ -7,8 +7,9 @@
 //! through the same source; the KV cache lives under its own explicit
 //! allocation, bounded by the model's context length.
 
+use crate::accounting::{MemoryReport, PerfCounters};
 use crate::buffer_pool::BufferPool;
-use crate::executor::{run_matvec, MatVecEndpoint, SliceError};
+use crate::executor::{run_matvec_stats, MatVecEndpoint, SliceError};
 use crate::gguf::Gguf;
 use crate::math;
 use crate::planner::Planner;
@@ -130,8 +131,15 @@ pub struct LlamaRuntime {
     pool: BufferPool,
     planner: Planner,
     /// Per layer: key and value slots, each `pos * kv_dim` f32, allocated
-    /// once at open to the model's context length.
+    /// once at open to the effective context length.
     kv_cache: Vec<KvLayer>,
+    /// The context the KV cache was actually sized for: the model's context
+    /// clamped by the caller's limit.
+    kv_context: usize,
+    /// Bytes before the first tensor, parsed once at open.
+    metadata_bytes: u64,
+    /// Measurements of the planned path, accumulated across forward passes.
+    pub counters: PerfCounters,
 }
 
 struct KvLayer {
@@ -140,19 +148,33 @@ struct KvLayer {
 }
 
 impl LlamaRuntime {
-    /// Open a model: parse metadata once, allocate the working set once.
+    /// Open a model with the full context its metadata declares.
     pub fn open(path: &Path) -> Result<Self, InferenceError> {
+        Self::open_with_limits(path, usize::MAX)
+    }
+
+    /// Open a model with an explicit context limit: the KV cache is sized for
+    /// the model's context clamped to `max_context`, and any position past
+    /// that limit is rejected instead of silently overrunning the cache.
+    pub fn open_with_limits(path: &Path, max_context: usize) -> Result<Self, InferenceError> {
         let gguf = Gguf::open(path)?;
         let cfg = LlamaConfig::from_gguf(&gguf)?;
         let tokenizer = Tokenizer::from_gguf(path)?;
+        let metadata_bytes = gguf.data_offset;
         drop(gguf);
         let model = GgufModelSource::open(path)?;
 
+        let kv_context = cfg.context.min(max_context);
+        if kv_context == 0 {
+            return Err(InferenceError::Unsupported(
+                "context limit is zero: no position would fit".into(),
+            ));
+        }
         let kv_dim = cfg.kv_dim();
         let kv_cache = (0..cfg.layers)
             .map(|_| KvLayer {
-                k: vec![0f32; cfg.context * kv_dim],
-                v: vec![0f32; cfg.context * kv_dim],
+                k: vec![0f32; kv_context * kv_dim],
+                v: vec![0f32; kv_context * kv_dim],
             })
             .collect();
         Ok(Self {
@@ -163,12 +185,48 @@ impl LlamaRuntime {
                 .map_err(|e| InferenceError::Unsupported(format!("buffer pool: {e}")))?,
             planner: Planner::new(4096),
             kv_cache,
+            kv_context,
+            counters: PerfCounters::default(),
+            metadata_bytes,
         })
+    }
+
+    /// The context the KV cache was sized for.
+    pub fn kv_context(&self) -> usize {
+        self.kv_context
+    }
+
+    /// A snapshot of the weight pool's counters.
+    pub fn pool_counters(&self) -> crate::buffer_pool::PoolCounters {
+        self.pool.counters()
+    }
+
+    /// The runtime's declared memory budget, by category.
+    pub fn memory_report(&self) -> MemoryReport {
+        let kv_dim = self.cfg.kv_dim();
+        MemoryReport {
+            weight_pool_bytes: self.pool.declared_bytes(),
+            kv_state_bytes: (self.cfg.layers * self.kv_context * kv_dim * 2 * 4) as u64,
+            activation_bytes: self.activation_bytes(),
+            metadata_bytes: self.metadata_bytes,
+        }
+    }
+
+    /// Scratch and activations of one forward pass: the largest matvec
+    /// input and output vectors plus the attention working set (query, key,
+    /// value, attention output, and the ffn gate/up/down/act vectors),
+    /// all f32.
+    fn activation_bytes(&self) -> u64 {
+        let cfg = self.cfg;
+        let kv_dim = cfg.kv_dim();
+        let ffn_bytes = 4 * cfg.ffn * 4;
+        let attn_bytes = (2 * cfg.n_embd + 2 * kv_dim) * 4;
+        (ffn_bytes + attn_bytes) as u64
     }
 
     fn matvec(&mut self, name: &str, x: &[f32]) -> Result<Vec<f32>, InferenceError> {
         let meta = self.model.tensor_meta(name)?;
-        run_matvec(
+        let (out, stats) = run_matvec_stats(
             self.model.source(),
             &mut self.planner,
             &self.pool,
@@ -176,7 +234,9 @@ impl LlamaRuntime {
             &meta,
             x,
         )
-        .map_err(InferenceError::from)
+        .map_err(InferenceError::from)?;
+        self.counters.add_matvec(&stats);
+        Ok(out)
     }
 
     /// Read one whole 1-D tensor (a norm or bias) as f32.
@@ -236,9 +296,9 @@ impl LlamaRuntime {
     /// scheduler milestone.
     pub fn forward(&mut self, token: usize, pos: usize) -> Result<Vec<f32>, InferenceError> {
         let cfg = self.cfg;
-        if pos >= cfg.context {
+        if pos >= self.kv_context {
             return Err(InferenceError::Unsupported(format!(
-                "position {pos} past the model context of {}",
+                "position {pos} past the runtime context limit of {}",
                 cfg.context
             )));
         }
@@ -346,10 +406,14 @@ impl LlamaRuntime {
     ) -> Result<Vec<usize>, InferenceError> {
         let mut out = Vec::new();
         let mut logits: Option<Vec<f32>> = None;
+        let t_prefill = std::time::Instant::now();
         for (i, &t) in prompt.iter().enumerate() {
             logits = Some(self.forward(t, i)?);
         }
+        self.counters.prefill_tokens += prompt.len() as u64;
+        self.counters.prefill_us += t_prefill.elapsed().as_micros() as u64;
         let eos = self.tokenizer.eos();
+        let t_decode = std::time::Instant::now();
         for _ in 0..max_tokens {
             let current = logits.as_deref().ok_or_else(|| {
                 InferenceError::Unsupported("empty prompt: nothing to condition on".into())
@@ -366,6 +430,8 @@ impl LlamaRuntime {
             out.push(next);
             logits = Some(self.forward(next, prompt.len() + out.len() - 1)?);
         }
+        self.counters.decode_tokens += out.len() as u64;
+        self.counters.decode_us += t_decode.elapsed().as_micros() as u64;
         Ok(out)
     }
 
@@ -786,6 +852,59 @@ mod tests {
         let (p, mut rt, _w) = open_synthetic("ctx");
         let err = rt.forward(1, CONTEXT).unwrap_err();
         assert!(matches!(err, InferenceError::Unsupported(_)));
+        std::fs::remove_file(p).ok();
+    }
+
+    #[test]
+    fn open_with_limits_clamps_the_kv_cache() {
+        let p = temp_path("limits");
+        write_llama_gguf(&p);
+        let full = LlamaRuntime::open(&p).unwrap();
+        assert_eq!(full.kv_context(), CONTEXT);
+
+        let mut rt = LlamaRuntime::open_with_limits(&p, 3).unwrap();
+        assert_eq!(rt.kv_context(), 3);
+        let kv_expected = (LAYERS * 3 * rt.cfg.kv_dim() * 2 * 4) as u64;
+        assert_eq!(rt.memory_report().kv_state_bytes, kv_expected);
+        assert!(rt.memory_report().kv_state_bytes < full.memory_report().kv_state_bytes);
+
+        rt.forward(1, 2).unwrap();
+        let err = rt.forward(1, 3).unwrap_err();
+        assert!(err.to_string().contains("context limit"), "{err}");
+
+        assert!(LlamaRuntime::open_with_limits(&p, 0).is_err());
+        std::fs::remove_file(&p).ok();
+    }
+
+    #[test]
+    fn counters_track_the_planned_path() {
+        let (p, mut rt, _w) = open_synthetic("counters");
+        let out = rt.generate_ids(&[3usize, 7, 1], 4).unwrap();
+        let c = rt.counters;
+        assert!(c.matvecs > 0);
+        assert!(c.tiles >= c.matvecs);
+        assert!(c.bytes_read > 0);
+        assert!(c.storage_us > 0 || c.compute_us > 0);
+        assert_eq!(c.prefill_tokens, 3);
+        assert_eq!(c.decode_tokens, out.len() as u64);
+        assert!(c.prefill_us > 0 || c.decode_us > 0);
+        assert!(c.bytes_per_decode_token() > 0.0);
+        std::fs::remove_file(p).ok();
+    }
+
+    #[test]
+    fn memory_report_covers_every_category() {
+        let (p, rt, _w) = open_synthetic("report");
+        let r = rt.memory_report();
+        assert_eq!(r.weight_pool_bytes, 2 * 4096);
+        let kv = (LAYERS * CONTEXT * rt.cfg.kv_dim() * 2 * 4) as u64;
+        assert_eq!(r.kv_state_bytes, kv);
+        assert!(r.activation_bytes > 0);
+        assert!(r.metadata_bytes > 0);
+        assert_eq!(
+            r.total(),
+            r.weight_pool_bytes + r.kv_state_bytes + r.activation_bytes + r.metadata_bytes
+        );
         std::fs::remove_file(p).ok();
     }
 }

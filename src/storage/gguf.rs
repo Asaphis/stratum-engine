@@ -65,6 +65,13 @@ impl GgufModelSource {
         &self.source
     }
 
+    /// Bytes before the first tensor: header, metadata key/values, and the
+    /// tensor table. This is what parsing holds in memory for the model's
+    /// lifetime.
+    pub fn metadata_bytes(&self) -> u64 {
+        self.gguf.data_offset
+    }
+
     /// One entry from the parsed tensor table.
     pub fn tensor_info(&self, name: &str) -> Option<&TensorInfo> {
         self.gguf.tensor(name)

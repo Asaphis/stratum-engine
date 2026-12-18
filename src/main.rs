@@ -6,6 +6,7 @@
 //! compute and I/O overlapped so neither waits.
 
 mod architectures;
+mod accounting;
 mod bench;
 #[allow(dead_code)]
 mod buffer_pool;
@@ -45,6 +46,8 @@ COMMANDS:
     generate Run the forward pass and generate tokens from a prompt.
     infer    Generate with the storage-to-compute runtime (planner, pool,
              leased buffers, ranged weight reads) on a llama-family GGUF.
+    perf     Run `infer` and report the memory budget plus measured storage
+             and compute time, bytes per token, and decode speed.
     tiers    Show how a RAM budget splits the model into pinned and streamed
              weights, and the resulting cost per token. Plans only.
 
@@ -73,6 +76,7 @@ fn main() -> ExitCode {
         "stream" => cmd_stream(&args[1..]),
         "generate" => cmd_generate(&args[1..]),
         "infer" => cmd_infer(&args[1..]),
+        "perf" => cmd_perf(&args[1..]),
         "tiers" => cmd_tiers(&args[1..]),
         other => {
             eprintln!("unknown command: {other}\n\n{USAGE}");
@@ -131,6 +135,68 @@ fn cmd_bench(args: &[String]) -> ExitCode {
 
 /// Stream every layer once with a prefetching reader and report overlap.
 /// This is the measurement that tells us whether the architecture holds.
+fn cmd_perf(args: &[String]) -> ExitCode {
+    let Some(path) = args.first() else {
+        eprintln!("perf needs a model path\n\n{USAGE}");
+        return ExitCode::from(2);
+    };
+    let path = PathBuf::from(path);
+    let max_tokens = flag(args, "--tokens", 32) as usize;
+    let limit = flag(args, "--ctx", 0) as usize;
+    let prompt = args
+        .windows(2)
+        .find(|w| w[0] == "--prompt")
+        .map(|w| w[1].clone())
+        .unwrap_or_else(|| "Hello".into());
+
+    println!("stratum perf (storage-to-compute runtime)");
+    let mut rt = match if limit == 0 {
+        architectures::llama::LlamaRuntime::open(&path)
+    } else {
+        architectures::llama::LlamaRuntime::open_with_limits(&path, limit)
+    } {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("model: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let cfg = rt.cfg;
+    println!(
+        "  model     {} layers, {} embd, {} heads ({} kv), ctx {} (kv sized for {})",
+        cfg.layers, cfg.n_embd, cfg.n_heads, cfg.n_kv_heads, cfg.context, rt.kv_context()
+    );
+
+    println!("\nmemory budget by category:");
+    for line in rt.memory_report().to_string().lines() {
+        println!("  {line}");
+    }
+
+    let out = match rt.generate(&prompt, max_tokens) {
+        Ok(out) => out,
+        Err(e) => {
+            eprintln!("inference failed: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let pool = rt.pool_counters();
+    println!("\nmeasured on this run:");
+    for line in rt.counters.to_string().lines() {
+        println!("  {line}");
+    }
+    println!("  pool high-water  {} of {} slots", pool.high_water, pool.slot_count);
+    println!("  pool waits       {} us across {} contended acquires", pool.total_wait_us, pool.contended_acquires);
+    let tiles = rt.counters.tiles;
+    if tiles > 0 {
+        let avg = rt.counters.bytes_read as f64 / tiles as f64;
+        println!("  avg tile         {:.0} bytes over {} tiles", avg, tiles);
+    }
+    println!("  read overlap     none: reads are synchronous in this path");
+    println!("\noutput: {out:?}");
+    ExitCode::SUCCESS
+}
+
 fn cmd_infer(args: &[String]) -> ExitCode {
     let Some(path) = args.first() else {
         eprintln!("infer needs a model path\n\n{USAGE}");
