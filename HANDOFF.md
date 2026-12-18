@@ -1,621 +1,382 @@
-# STRATUM — PROJECT HANDOFF
+# Stratum: storage-to-compute inference architecture and implementation handoff
 
-**Written for:** another AI taking over this project.
-**Written by:** the previous AI (Accio), at the owner's request.
-**Date of handoff state:** see §15 (git state).
-**Owner:** the user (developer, "Asaphis" on GitHub). He is the one who will paste this to you and run commands.
+**Purpose:** This is the working specification for rebuilding Stratum in this repository. A new AI or engineer should be able to start from this document, inspect the listed source files, and implement the next milestone without asking the owner to repeat the project goal.
 
-Read §1–§2 first. They tell you what the goal actually is and what will get you
-fired. Everything after that is evidence.
+**Repository:** [`Asaphis/stratum-engine`](https://github.com/Asaphis/stratum-engine)  
+**Source of truth:** `main`  
+**Repository revision inspected for this handoff:** `e35c96a922dc2fa1be5ecde6ce82a1f38a508de1`  
+**Written:** 2026-12-18  
+**Owner:** Husse Ferix (`Asaphis` on GitHub)
 
----
+This handoff replaces an older, model-debugging-focused `HANDOFF.md`. The old document mixed useful model facts with outdated GitHub state, unresolved numerical hypotheses, and stale instructions to continue expensive runs against the prototype. This document re-centres the work on the requested storage-to-compute architecture. It distinguishes facts in the repository from goals, proposed design, and work that has not been done.
 
-## 1. What Stratum is, and what the owner asked for
+## Read this first: the goal and the implementation rule
 
-Stratum is the owner's **own LLM inference engine**, written in Rust, MIT-licensed,
-at `https://github.com/Asaphis/stratum-engine`.
+Stratum is the owner's own inference engine. Its defining goal is to make a model usable even when the complete model weights do not fit in RAM. The model's durable weights live in storage. Stratum plans the byte ranges needed for computation, transfers bounded tiles into reusable working buffers, and sends those tiles to a compute endpoint. RAM is a managed working resource, not the only place the complete model can live.
 
-The idea belongs to the owner. Stated plainly, in his words:
+The rebuild must change the system's architecture, not just improve the current Gemma output or wrap the current CLI in a chat UI. Keep the work in `Asaphis/stratum-engine`. The end state must be integrated on `main`; do not leave the actual rebuild stranded in a disconnected local workspace or an unmerged branch. Keep the repository buildable at each milestone and publish progress in small, understandable commits.
 
-> "we can combine both storage and the RAM to be working together… if it will
-> require to use 32 RAM the third and the only RAM that available was 15 the rest
-> we came from the storage itself so that the RAM can be faster it can reply faster."
+Start with a mock weight source and synthetic operations. Do not begin by downloading a huge model, rerunning the long Gemma generation, tuning its tokenizer again, or spending time on the old forward-pass fault. Those tasks do not prove that the new storage, planning, buffer, and compute contracts work. The old inference path is a prototype to learn from and selectively reuse, not the architecture that the new design must preserve.
 
-So the design is **two tiers, not one**:
+When reporting progress, say plainly which files changed, which tests ran, what is on GitHub, and what remains. Never describe a plan as an implemented feature. Never call token IDs an answer. Do not quote performance as an engine result unless it was measured on the stated engine path and hardware.
 
-- **Storage** holds the model. It is treated as the memory that stores the weights.
-- **RAM** holds as much of the model as it can afford, plus the working buffers and the
-  KV cache. The part of the model that fits in RAM costs no I/O at all.
+## What the owner is trying to build
 
-The owner's box has 16 GB RAM and a 23 GB model. The engine must run it anyway, and
-must put RAM to work so the part that does not fit is smaller.
+The owner wants an inference engine that lets a person use a model larger than the machine's RAM by keeping model weights in abundant storage and moving only the needed portions through a controlled working set. The user should be able to ask a normal question and receive decoded natural-language output. Stratum is the engine that loads and runs models; a terminal chat command or HTTP API is a client interface to that engine, not the engine itself.
 
-He is explicit that **speed is the point**: "we can run a big model on a small machines
-problem is how faster it is the token."
+The intended trade is storage capacity for model residency. A machine with modest RAM should be able to host a larger model file than would fit in that RAM. More or faster RAM can improve caching and working-set capacity. Storage characteristics, transfer planning, compute throughput, and reuse influence response time. A large storage device by itself does not make weights arrive instantly, and the engine must measure the actual system rather than assume a speed.
 
-He is also explicit that the engine must **talk like a chat system**:
+The owner has repeatedly asked that the system process complex or long questions correctly, including arithmetic and prompts containing contradictions. For example, a response to “If it takes 5 machines 5 minutes to make 5 widgets, how long would it take 100 machines to make 100 widgets? Explain step by step” should reason from the stated production rate and explain that it remains 5 minutes under the same assumptions. The inference engine must faithfully execute the selected model and return usable text. Storage architecture does not by itself add knowledge or guarantee a model's reasoning quality; quality must be evaluated separately from I/O correctness.
 
-> "if I send hello is not going to be replying me with one one token… it to be something
-> that is already like [a proper system]"
-> "are you telling me that you should come back with a token for me… how am I going to
-> understand the token am I going to eat the token."
+The owner's ideas, retained as requirements, are:
 
-Meaning: `stratum` must take a question in English and give an answer in English. Printing
-token IDs and calling that a result is, to him, a failure of the deliverable — this has
-already happened twice and it is why he is angry.
+1. Build and own an inference engine rather than abandon the desired model just because it is large.
+2. Let storage hold weights that do not fit in RAM; do not make full-model residency in RAM a prerequisite for execution.
+3. Use RAM and storage together. Use RAM where it accelerates active work, while keeping the full model in storage.
+4. Give the engine a predictable, configurable amount of working memory. A throttled or slower storage provider should affect service time, not corrupt execution or cause unbounded memory growth.
+5. Make storage, memory, planning, and computation parts of one inference architecture. Do not treat a chat interface as a substitute for the engine.
+6. Return decoded answers in plain language at the user-facing layer, not only token IDs.
+7. Investigate and measure bottlenecks before claiming a limit or promising a speed.
+8. Explain what is being built, why each step advances the architecture, and what has actually been completed.
+9. Build and test inexpensive synthetic paths before costly full-model runs.
+10. Keep the selected GitHub repository as the source of truth and get the completed rebuild onto `main`.
 
-**Current status in one line:** the engine loads the real 23 GB model, runs a 48-layer
-forward pass, streams from disk with RAM tiering and measured speedups — but the
-**generated text is still wrong**: it emits one token repeated (see §9). Correctness of
-the forward pass is the open problem. Everything else is waiting on it.
+## Important boundaries and clarifications
 
----
+“Storage-to-compute” means that storage is the durable source of model weight bytes and the engine streams planned ranges into bounded memory used by a compute device. It does not mean that an ordinary storage device performs neural-network arithmetic without data movement. CPU instructions, and any later accelerator, operate on data available to them through their memory interface. The design goal is to control and minimize the resident working set, schedule movement, reuse data, and overlap useful I/O and compute.
 
-## 2. The owner's rules — follow these or he will stop the session
+The design must not silently assume that RAM is irrelevant. RAM is still used for bounded transfer buffers, current activations, temporary compute state, tokenizer and runtime state, and key/value (KV) cache. Some of these may later gain paging or storage-backed policies. The point is that the complete weights need not all be resident at once. A working tile that is too large for the configured buffer must be subdivided by the planner or fail with a clear error; it must not trigger an untracked allocation.
 
-These are hard constraints he set across the whole project. They are not style
-preferences.
+The engine can increase throughput by batching compatible work and reusing fetched tiles across requests. That does not mean a single request's autoregressive output tokens can all be computed at once: later tokens depend on earlier tokens. Prompt prefill can process multiple prompt positions together when the kernels support it. Separate requests can be scheduled together. Measure latency and throughput separately.
 
-1. **Never say "it can't be done" before testing it.** He reacts very strongly to
-   physics/ceiling framing. His words: "you only came up with I cannot it cannot we can't
-   be able to do it… don't waste my credit anymore." If something looks impossible, say
-   what you measured and what you will try next. Do not redirect him to a different
-   approach (a smaller model, a paid API, a GPU) — he has refused all of those.
-2. **Never assert a hardware limit before measuring it.** He requires the measurement
-   first. A previous AI declared the disk a "750 MB/s ceiling" from one stream; the
-   proper test showed 737 MB/s flat across 1–16 parallel streams. The number survived, the
-   claim as stated did not.
-3. **Fix correctness before quoting speed.** He agreed that timing a broken forward pass
-   is meaningless. Do not report tokens/sec from a pass whose output is garbage.
-4. **Give him commands he can run himself.** He runs them in his own Lightning terminal
-   and pastes the output back. Costly multi-minute runs should be launched in the
-   background with a log file, not blocking.
-5. **Explain what you are building and where it stands.** He has objected to silent
-   work: "have you done with everything I'm I don't understand what are you doing
-   please."
-6. **Do not ask "should we continue?"** after he has already said continue. He called
-   this "a stupid question".
-7. **Do not touch his MIA backend.** It is production. Different project.
-8. **Deliver results, not raw internals.** His word for internals-only output is
-   "rubbish". He wants the answer, and the numbers that prove it.
-9. **He asked to have each idea he shares remembered individually, in order.** The
-   ordered list of his 12 requirements is in §16. Keep it.
+No “few milliseconds per answer” promise is established. End-to-end time depends on model architecture, bytes actually moved, storage latency and bandwidth, cache hits, tile sizes, compute kernels, prompt length, output length, KV-cache policy, and concurrency. A small storage-backed memory footprint is the first design objective; low latency is an optimization objective that must be demonstrated with benchmarks.
 
-He also asked, verbatim: "you don't do research on your own you don't find things I even
-give you directions." Do the research. Search the literature before concluding.
+Mixture-of-Experts (MoE) routing can reduce weight traffic only for models that actually have expert routing and only when the router's chosen expert ranges can be identified and fetched efficiently. The current 12B Gemma 4 test model is not evidence for an MoE implementation. Do not describe MoE as already supported. First prove the storage and execution contracts with a dense, synthetic operation; add expert-aware planning as a later model-family capability.
 
----
+## What is in `main` today
 
-## 3. Access and credentials — read this before you ask him for anything
+The inspected tree at `e35c96a` contains `Cargo.toml`, `README.md`, `HANDOFF.md`, `src/bench.rs`, `src/gguf.rs`, `src/io.rs`, `src/main.rs`, `src/math.rs`, `src/model.rs`, `src/pipeline.rs`, `src/tier.rs`, `src/tokenizer.rs`, and `tools/probe_norms.py`.
 
-**What exists:**
+This is more than an I/O-only stub. The repository has a GGUF parser, direct-file reader, RAM-tier planner, a layer-oriented prefetch pipeline, a CPU Gemma 4 forward pass, a tokenizer/chat-template path, and CLI commands for inspecting and generating. Those are prototype components and useful evidence. Their existence does not mean the requested architecture is complete.
 
-| Thing | Value |
-|---|---|
-| SSH private key file | `/home/accio/.ssh/mia_box` (ED25519), in the Workspace container |
-| SSH user@host | `s_01m9xbj2n4xdfbjjawcpc6x7d5@ssh.lightning.ai` |
-| Server hostname (last seen) | `cs-01ma2awfnx9v4bzrfmetv5htjy` — **it changes on every restart** |
-| Code on the server | `/home/zeus/stratum` |
-| Model on the server | `/home/zeus/mia/models/gemma-4-12B-it-bf16.gguf` |
-| Local copy of the code | Workspace `project/stratum` |
-| GitHub repo | `https://github.com/Asaphis/stratum-engine` (public, MIT) |
-| Git author configured | `Asaphis <asaphis@users.noreply.github.com>` |
-
-**What does NOT exist — be honest with him about this:**
-
-- **No GitHub token is stored anywhere.** One was supplied earlier in the session, but the
-  container was reset and it is gone. Consequence: `git push` fails with
-  `fatal: could not read Username for 'https://github.com'`. There is no credential helper
-  and no `~/.git-credentials`. Commits are made locally and stay local until he supplies a
-  fresh token (or pushes himself). **Do not claim a push succeeded without a receipt.**
-- **No passwords.** SSH is key-based only. The key material is not reproduced in this
-  document on purpose — if the next AI needs SSH, he must attach the key file separately.
-- **The local Rust toolchain is gone.** A local `cargo` was installed during the session
-  to keep testing while SSH was down; the container reset removed it (`HOME` is `/root`
-  now, no `~/.cargo`). Build on the server instead, or reinstall.
-- **SSH is currently refusing the key** with `Permission denied (publickey)`. This has
-  happened twice before when the box restarted, and it came back on its own after he
-  confirmed the server was up. If it fails, tell him, do not spin.
-
-**SSH invocation that works when the box is up** (the hostname change makes the host key
-stale, hence the two extra flags):
-
-```
-ssh -i /home/accio/.ssh/mia_box -o BatchMode=yes -o IdentitiesOnly=yes \
-    -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR \
-    s_01m9xbj2n4xdfbjjawcpc6x7d5@ssh.lightning.ai '<command>'
-```
-
----
-
-## 4. The hardware, measured
-
-| Property | Measured value | How |
+| Current path | What it does at the inspected revision | Rebuild relevance |
 |---|---|---|
-| CPU | 4 | `nproc` |
-| RAM total | 15990 MB | `/proc/meminfo` |
-| RAM available | 13323–13888 MB | `/proc/meminfo` |
-| Disk | 369 G, 306–307 G free on `/home/zeus` | `df` |
-| **Cold disk read** | **737–740 MB/s**, flat at 1, 2, 4, 8 and 16 parallel streams | `stratum bench`, O_DIRECT, page cache bypassed |
-| **Page-cache read** | **~5.1 GB/s** | comparative read |
-| Single-stream bench | sequential `502.3 MB/s`, random `520.9 MB/s`, p99 `35.92 ms` | `stratum bench` (8 MiB blocks, 2 GiB pass) |
-| Stream test | `22.18 GiB in 30.1 s (793 MB/s)`, `waited 34.62 s (92.8%)` | `stratum stream` |
+| `src/io.rs` | Unix `O_DIRECT` file reader, 4096-byte alignment, aligned allocation, unaligned-read staging | Keep as a low-level local-file implementation behind a storage abstraction. Do not make all backends depend on a local path or a particular filesystem. |
+| `src/gguf.rs` | Parses GGUF metadata and tensor entries; exposes tensor offsets and reads | Reuse as an initial format/index adapter. The parser should identify ranges without loading the complete weight payload. |
+| `src/tier.rs` | Chooses complete transformer layers in file order for a RAM budget; loads chosen tensors into per-tensor `Vec<u8>` allocations. The embedding remains streamed. | This is a basic static residency policy, not the target reusable buffer pool or operation planner. Evolve or replace it behind explicit budgets. |
+| `src/pipeline.rs` | Groups tensors into embed/layer/output steps; a `sync_channel(depth)` bounds the number of queued chunks. The reader allocates a fresh `Vec<u8>` for all disk tensors in a whole step. | It has producer/consumer plumbing, but no explicit total byte budget or reusable leased tile pool. Replace its layer-sized dynamic chunks incrementally. |
+| `src/model.rs` | Parses Gemma 4 geometry, caches small vectors, stores an f32 KV cache, and runs a token-at-a-time CPU forward pass using the pipeline | Keep as a prototype adapter and eventual integration target. Separate model-family graph logic from storage, planner, scheduler, and executor contracts. |
+| `src/math.rs` | CPU decoding and kernels for F32/F16/BF16, including normalization, RoPE, matvec, softmax, and GELU | Reuse only after each kernel's inputs and model semantics are validated. First CPU endpoint can call an intentionally small representative kernel. |
+| `src/tokenizer.rs` | SentencePiece-style encoding, decoding, and the current Gemma 4 chat template | The latest commit honors `tokenizer.ggml.add_space_prefix`; the commit message reports matching token IDs for raw “Hello” and the full chat prompt. This does not verify generated answer correctness. |
+| `src/bench.rs` | Cold storage benchmark | Retain and extend for source/backend and end-to-end measurements. A storage benchmark is not an inference benchmark. |
+| `src/main.rs` | CLI entry point for `bench`, `info`, `inspect`, `meta`, `layers`, `stream`, `generate`, and `tiers` | Keep interface glue out of core architecture. Add or adapt commands only when library milestones work. |
+| `tools/probe_norms.py` | Diagnostic GGUF inspection/probe script | Optional diagnostic for the old Gemma numerical path. It is not a prerequisite for the storage architecture milestone. |
 
-The 737 MB/s figure matters: it sets the cost of a token for a dense model.
-`22.18 GiB / 737 MB/s ≈ 32 s` per token with nothing pinned in RAM.
+The present pipeline's channel capacity counts messages, not a configured global byte allowance for all live transfers. Each message owns a dynamically allocated chunk sized to a complete step. This is bounded in count but is not the explicit, reusable, byte-accounted memory pool specified below. Similarly, `RamTier` pins whole layers at startup; it is not a general cache, range planner, or admission controller.
 
-**No GPU is used or recommended.** He has none and has rejected the suggestion.
+The README is out of sync with the source tree. It says the inference pipeline is not built and marks several existing prototype parts as future work. It also describes a proposed file format and MoE scheduler that are not implemented in the inspected files. Update `README.md` after the architecture milestone is agreed in code; do not mistake its roadmap for the actual current implementation.
 
----
+### What the latest tokenizer commit does and does not establish
 
-## 5. The model file
+`e35c96a` is on `main`. Its commit message says the tokenizer now respects the GGUF `tokenizer.ggml.add_space_prefix` flag and that the raw “Hello” input and full Gemma 4 chat prompt match reference token IDs. This is a tokenizer correctness change.
 
-`/home/zeus/mia/models/gemma-4-12B-it-bf16.gguf` — exactly `23832066272` bytes.
-A sibling `mmproj-gemma-4-12B-it-f16.gguf` (`122031552` bytes) exists and is **unused**.
+The previous handoff recorded a long run that emitted the same Arabic token repeatedly. That run predates `e35c96a`. This handoff does not claim that generation was rerun after the tokenizer change, that the repeated-token symptom is fixed, or that the complete forward pass matches a reference implementation. Defer further old-path numerical diagnosis until the storage/planner/buffer/endpoint milestone is implemented with mocks. Later, run a targeted correctness comparison as a separate, explicitly scoped task.
 
-GGUF v3. `general.architecture = gemma4`. Alignment 32. Tensor data starts at byte
-`15823584`. 667 tensors, 22.18 GiB.
+## Target architecture
 
-Metadata, verbatim from `stratum meta`:
+The runtime should be divided into contracts that can be tested independently. The first implementation can be synchronous and CPU-only. The interfaces should not assume that storage, computation, or model metadata are tied to one file or one architecture.
 
-```
-gemma4.attention.head_count           = U32(16)
-gemma4.attention.head_count_kv        = [48 items]        (per-layer)
-gemma4.attention.key_length           = 512
-gemma4.attention.key_length_swa       = 256
-gemma4.attention.value_length         = 512
-gemma4.attention.value_length_swa     = 256
-gemma4.attention.layer_norm_rms_epsilon = 1e-6
-gemma4.attention.sliding_window       = 1024
-gemma4.attention.sliding_window_pattern = [48 items]
-gemma4.attention.shared_kv_layers     = 0
-gemma4.block_count                    = 48
-gemma4.embedding_length               = 3840
-gemma4.embedding_length_per_layer_input = 0
-gemma4.feed_forward_length            = 15360
-gemma4.final_logit_softcapping        = 30.0
-gemma4.rope.dimension_count           = 512
-gemma4.rope.dimension_count_swa       = 256
-gemma4.rope.freq_base                 = 1000000.0
-gemma4.rope.freq_base_swa             = 10000.0
-gemma4.context_length                 = 131072
-general.file_type                     = 32
-general.finetune                      = "it"
-general.name                          = "Gemma 4 12B It"
-general.quantization_version          = 2
-general.size_label                    = "12B"
-general.tags                          = ["any-to-any"]
-general.license                       = "apache-2.0"
+### 1. Model metadata and weight source
+
+A model artifact has metadata describing architecture, tensors, shapes, dtypes, and storage locations. A `WeightSource` exposes exact byte ranges from a backing store. The first implementations should be:
+
+- `MockWeightSource`: deterministic in-memory/synthetic bytes for tests; no large model or network required.
+- `FileWeightSource`: local file ranges, initially adapted from `DirectFile` and/or a buffered implementation where needed.
+- `GgufWeightSource`: maps GGUF tensor metadata to source offsets and lengths without loading the complete weight payload.
+
+A future object/cloud storage adapter can implement the same contract. Do not implement a provider integration until the target provider, its range-read semantics, credentials, retry rules, and deployment environment are known. The interface must report short reads, timeouts, missing ranges, and provider errors. Retry policy must be bounded and cancellation-aware.
+
+A Rust-shaped starting contract, to refine during implementation, is:
+
+```rust
+pub trait WeightSource: Send + Sync {
+    fn len(&self) -> Result<u64, StorageError>;
+    fn read_exact_at(&self, offset: u64, out: &mut [u8]) -> Result<(), StorageError>;
+}
 ```
 
-Facts that matter for the forward pass:
-
-- **`block_count` 48, `embedding_length` 3840, `feed_forward_length` 15360.**
-- **`head_count` 16 but `key_length` 512** ⇒ `q_dim = 16 × 512 = 8192`, which is larger
-  than `n_embd = 3840`. This is unusual and worth double-checking against the actual
-  tensor shapes (see §10, hypothesis B).
-- **`head_count_kv` is a 48-element array**, not a scalar — per-layer KV head counts.
-  A code path that reads it as a scalar is wrong.
-- **`sliding_window_pattern` is a 48-element array of bools** — some layers are
-  sliding-window (1024), the rest are full attention. The SWA layers use the `_swa`
-  key/value lengths (256) and the `_swa` rope base (1e4); full layers use 512 and 1e6.
-- **There is no `output.weight`** ⇒ tied embeddings is correct: the output projection is
-  `token_embd.weight` again, streamed a second time at the end of each pass.
-- **`rope_freqs.weight` is present**, dims `(256,)`, dtype F32, first four values
-  `1.0, 1.0, 1.0, 1.0`. **The engine ignores it** and computes rotation frequencies from
-  `freq_base` instead. See §10, hypothesis A.
-- Model is **instruction-tuned** (`general.finetune = "it"`) and ships a canonical chat
-  template (see §8, item 3).
-
-Tokenizer: vocab 262144. `0 '<pad>'`, `1 '<eos>'`, `2 '<bos>'`, `3 '<unk>'`, `4 '<mask>'`,
-`46 '<|tool>'`, `47 '<tool|>'`, `48 '<|tool_call>'`, `49 '<tool_call|>'`,
-`50 '<|tool_response>'`, `51 '<tool_response|>'`, `52 '<|"|>'`, `98 '<|think|>'`,
-`100 '<|channel>'`, `101 '<channel|>'`, `105 '<|turn>'`, `106 '<turn|>'`.
-
-**`<start_of_turn>` does not exist in this vocabulary.** Gemma 2 and 3 use it; Gemma 4
-uses `<|turn>` / `<turn|>`. Do not copy Gemma 2/3 chat-format code into this project.
-
----
-
-## 6. What is in the repository
-
-```
-src/bench.rs      84   O_DIRECT benchmark: sequential, random, p99 latency
-src/gguf.rs      514   GGUF v3 parser: metadata, tensor table, offsets, typed values
-src/io.rs        208   O_DIRECT aligned reader
-src/main.rs      468   CLI: bench, info, inspect, meta, layers, stream, generate, tiers
-src/math.rs      358   BF16/F16/F32 decode, rms_norm, rope, gelu, matvec, softmax, dot
-src/model.rs     769   Arch from metadata, layer forward pass, KV cache, activation probe
-src/pipeline.rs  376   Prefetching reader thread + bounded channel; RAM/disk tier plumbing
-src/tier.rs      292   RAM tier: plan a budget, pin whole tensors in RAM
-src/tokenizer.rs 309   SentencePiece-style longest-match encoder, byte fallback, chat template
-HANDOFF.md             this file
-tools/probe_norms.py    diagnostic that reads the file and prints norm statistics (§11)
-```
-
-**3378 lines of Rust. 35 tests, all passing** (verified on the server after the last upload).
-
-### CLI
-
-```
-stratum bench    <file> [--bytes <n>] [--block <n>]
-stratum info     <file>
-stratum inspect  <file>
-stratum meta     <file>
-stratum layers   <file>
-stratum stream   <file>
-stratum generate <file> --prompt <s> --tokens <n> --ctx <n> --ram <bytes> [--depth <n>] [--raw]
-stratum tiers    <file> [--budget <gib>]
-```
-
-`--ram` is a **byte budget** for the resident tier (`--ram 12884901888` = 12 GiB).
-`--raw` disables the chat template. Default `--ram 0` streams every tensor.
-
----
-
-## 7. Measured runs — verbatim output
-
-These are real runs on the real 23 GB model on the owner's box. Nothing here is estimated
-unless it says "plan" or "arithmetic".
-
-### 7.1 RAM tier plan — `stratum tiers` (arithmetic only, no model run)
-
-```
-weights 22.18 GiB in 667 tensors
-budget  0 GiB -> pinned  0.00  stream 22.18  ~32.2 s/token
-budget  4 GiB -> pinned  3.79  stream 18.39  ~26.7 s/token
-budget  8 GiB -> pinned  7.61  stream 14.57  ~21.1 s/token
-budget 12 GiB -> pinned 11.82  stream 10.36  ~15.0 s/token
-```
-
-### 7.2 First full generate — everything streamed, raw prompt
-
-```
-prefill   6 tokens in 255.88s
-          144.32 GiB read, 744 MB/s
-          compute 24%   waiting on disk 69%
-decode    8 tokens in 294.67s
-          168.37 GiB read, 757 MB/s
-```
-
-This exposed that **prefill reads the whole model once per prompt token** — 6 prompt
-tokens = 6 full passes. Still not fixed (§12).
-
-### 7.3 Tiered generate — 12 GiB pinned, raw prompt
-
-```
-ram tier  11.82 GiB pinned, 10.36 GiB streams per pass
-kv cache  42.0 MiB for 64 tokens
-prefill   6 tokens in 288.40s
-          73.39 GiB read, 469 MB/s
-          compute 42%   waiting on disk 54%
-decode    4 tokens in 136.36s
-          36.69 GiB read, 506 MB/s
-total wall 424.82s
-token ids    [556, 556, 201, 201]
-decoded text "urur<i><i>"
-```
-
-The tiering works: per-token disk reads halved (24.0 → 12.2 GiB). **The text is still
-wrong.** Note this run is slower than §7.2 per byte (469 vs 744 MB/s) — the parallel
-tier reads and the single reader thread are not overlapping as well as they should, which
-is a real secondary issue worth measuring later, but it is not the correctness bug.
-
-### 7.4 Latest run — chat template applied, 12 GiB pinned
-
-```
-ram tier  11.82 GiB pinned, 10.36 GiB streams per pass
-model     gemma4  48 layers, 262144 vocab, 3840 embd
-resident  2.9 MiB of norms and scales; everything else streams
-kv cache  84.0 MiB for 128 tokens
-prompt    "What is the capital of France?"
-prompt ids [2, 105, 2364, 107, 3689, 563, 506, 5279, 529, 7001, 236881, 106, 107,
-            105, 4368, 107, 100, 45518, 107, 101]
-prefill   20 tokens in 779.56s
-
- فعل فعل فعل فعل فعل فعل
-
-token ids     [136511, 136511, 136511, 136511, 136511, 136511]
-decoded text  " فعل فعل فعل فعل فعل فعل"
-prefill      20 tokens, 779.52s wall, 0.026 tok/s
-             244.63 GiB read, 571 MB/s
-             compute 267.88s (34%)   waiting on disk 485.56s (62%)
-decode       6 tokens, 196.65s wall, 0.031 tok/s
-             61.16 GiB read, 583 MB/s
-             compute 69.04s (35%)   waiting on disk 121.07s (62%)
-total wall   976.28s
-```
-
-**This is the current state of the open bug.** The prompt IDs are exactly right — they
-decode to `<bos><|turn>user\nWhat is the capital of France?<turn|>\n<|turn>model\n<|channel>thought\n<channel|>`.
-The model receives a correct, correctly formatted prompt, and still answers with the same
-token six times.
-
----
-
-## 8. Bugs found and fixed — do not re-introduce these
-
-1. **GGUF data offset alignment (the big one, commit `56ac03a`).**
-   The data section starts at the next multiple of `general.alignment` after the header,
-   **not** at the raw cursor position. The cursor was at `15823555`, the true start is
-   `15823584` — 29 bytes of padding. Every tensor was read 29 bytes early; BF16 values
-   assembled from shifted bytes produced NaN, so the forward pass output token 0
-   (`<pad>`) for every step. Fix + two regression tests. **The returned `data_offset`
-   must be `cursor.div_ceil(alignment) * alignment`.**
-2. **Tiering was planned but never wired** (commit `43253ef`). `RamTier::load` existed and
-   was never called — the CLI had no way to enable it. The dead-code warning is what
-   exposed it. `Model::open_with_ram` / `open_full` and the `--ram` flag now exist.
-   **Lesson: treat dead-code warnings as bug reports.**
-3. **Chat template missing** (commit `a09c9cf`). The file is instruction-tuned; feeding a
-   bare sentence degrades it. Implemented `<bos> + <|turn>user\n + prompt + <turn|>\n +
-   <|turn>model\n + <|channel>thought\n + <channel|>` using the model's own canonical
-   template, plus `encode()` keeping SentencePiece's dummy prefix while `encode_body()`
-   omits it. Two regression tests. **Verified correct in the token IDs. This did not fix
-   the degenerate output — do not spend time re-checking the template.**
-
-Other fixes worth knowing: test fixtures kept vanishing because `/tmp` is swept — fixture
-files now live next to the test binary (`fixture_dir()`, overridable with
-`STRATUM_TEST_DIR`). Rust's `Value::Str` does not exist (it is `Value::String`).
-
----
-
-## 9. The open fault, described precisely
-
-**Symptom.** Every generated token is the same token, repeated for the whole budget.
-Two observations of it: `[556, 556, 201, 201]` → `"urur<i><i>"` before the template, and
-`[136511 × 6]` → `" فعل فعل فعل فعل فعل فعل"` after it. One logit dominates and wins
-every step. That is not the behaviour of a model with mild numerical noise — it is the
-signature of a forward pass that has lost the information it needs, or of logits that are
-being computed against the wrong vectors.
-
-**What has been ruled out (measured, not assumed):**
-
-- Not the GGUF parse. Tensor offsets, dims, dtypes and `data_offset` are correct; all
-  activations are finite; logits are finite.
-- Not NaN. After the alignment fix the activation trace is clean:
-  ```
-  embed  max|x|=15.6130
-  blk.0  64.4079    blk.5  128.8215   blk.10 111.3826   blk.15 156.7455
-  blk.20 160.4403   blk.25 166.3931   blk.30 188.9927   blk.35 157.0714
-  blk.40 161.2791   blk.45 165.4427
-  logits max|x|=330.6034
-  ```
-  Note the magnitudes: they grow to ~160 and stay there. That is plausible for residual
-  streams, but it is also consistent with a missing normalisation or a wrong one.
-- Not the prompt format. See §7.4.
-- Not the tokenizer. Encoding is identical to the owner's own independent run.
-- Not the embedding lookup or the tied output projection — the row read is
-  `token * n_embd * 2` bytes into a `(3840, 262144)` table, which matches GGUF's
-  row-major `ne[0]`-fastest layout, and the logits step re-reads the same table.
-
----
-
-## 10. Ranked hypotheses for the remaining fault
-
-Ordered by cost-to-test first, then plausibility. Each is a real suspect; none is
-confirmed. **Do not tell the owner one of these "is" the bug until it is measured.**
-
-### A. `rope_freqs.weight` is ignored — and it is per-dimension, not a formula
-The file ships a 256-float table. Gemma 4 uses it to scale rotation frequencies per
-dimension (this is how it differs from the simple `base^(-2i/d)` formula). The engine
-computes `freq_base.powf(-2i/n_rot)` instead and never reads the table. Wrong rotation
-angles corrupt every attention head, and the damage is coherent — it does not produce
-NaN, it produces confident garbage, which matches the symptom exactly.
-Also note the table's first values are `1.0, 1.0, 1.0, 1.0` where the engine's formula
-gives `1.0, 0.94746353, 0.89768713, 0.85052582` — a concrete, visible divergence.
-**Cost: one read + a lookup. Start here.**
-
-### B. The head geometry may be misderived
-`head_count = 16` with `key_length = 512` gives `q_dim = 8192` against `n_embd = 3840`,
-and `o_in = 16 × 512 = 8192`. Either the model really is built this way, or the shape
-derivation is wrong. `head_count_kv` is a per-layer array that the code reads with
-`get(i)`; if any layer's entry is 0 or missing the fallback silently becomes 1 KV head.
-Verify against the real `blk.0.attn_q.weight` / `attn_k.weight` / `attn_output.weight`
-dims before assuming.
-
-### C. V tied to K, and the ordering of the copy
-There is no `attn_v.weight` in the file, so the code sets `v = k`. It does that **before**
-rotary embedding is applied to `k`. If V is genuinely tied to K here, it is far from
-obvious whether the tied V should be the pre-rotated or post-rotated K — and choosing
-wrong makes attention semantically meaningless while every number stays finite. This
-one is architecturally suspicious and deserves a direct look at the Gemma 4 attention
-definition.
-
-### D. RMSNorm may be missing Gemma's `+1`
-`math::rms_norm` computes `x * scale * w`. Gemma's reference RMSNorm is
-`x * (1 + w)` — the weight is a delta around zero. If this file stores raw `w`, then
-multiplying by `w` alone both omits the +1 and under-scales every normed vector.
-Whether the converter folded the +1 in is **an empirical question**, and the mean of a
-norm tensor answers it: near `1.0` ⇒ folded in, near `0.0` ⇒ not folded and the code is
-wrong. `tools/probe_norms.py` prints exactly this.
-
-### E. Post-norm placement
-The code applies `post_attention_norm` to the attention output before the residual add
-and `post_ffw_norm` to the FFN output before adding, with `layer_output_scale` applied
-only to the FFN branch. Gemma 2/3 apply the post-norms to the sublayer outputs, so the
-shape of this is probably right — but the exact placement of the scale is worth checking
-against a reference implementation.
-
-### F. Softmax temperature at sampling
-`main.rs` calls `math::softmax(&mut last_logits, 0.8)`. With a single dominant logit this
-cannot matter, so it is **not** the cause of the repetition. Leave it alone until the
-distributions are sane, then revisit.
-
----
-
-## 11. The first thing to run
-
-`tools/probe_norms.py` is a standalone parser that reads the GGUF and prints:
-
-- the data offset and alignment (sanity check on the parse),
-- the real dims of `token_embd`, `blk.0.attn_q/k/v/output`, `ffn_gate/up/down`, `output`
-  — this settles **hypothesis B**,
-- for every norm tensor: `mean`, `min`, `max`, and how many values are nonzero
-  — this settles **hypothesis D** in one shot,
-- the first 8 values of `rope_freqs.weight` and every `blk.0`/`blk.1` tensor with its
-  dtype — this gives the numbers needed for **hypothesis A**.
-
-```
-scp -i /home/accio/.ssh/mia_box tools/probe_norms.py <user>@ssh.lightning.ai:/tmp/
-ssh ... 'python3 /tmp/probe_norms.py'
-```
-
-It is read-only and takes seconds. **It was written but never run** — SSH went back to
-`Permission denied (publickey)` immediately before it could be executed. Run it first and
-the two cheapest hypotheses are answered with data instead of argument.
-
-Then, in this order:
-
-1. Fix A (use the table) and re-run with the **same prompt** so the comparison is
-   like-for-like. A 20-token prompt is ~13 minutes, so launch it in the background with
-   `nohup ... > /tmp/gen.log 2>&1 &` and poll the log.
-2. If still degenerate, apply the answer from the probe to B and D.
-3. If still degenerate, examine C (the tied V) against the architecture definition.
-4. Only after the text is correct, go to §12.
-
----
-
-## 12. Known gaps, in priority order
-
-1. **Prefill does not batch.** `Model::forward` takes one token; the prefill loop calls it
-   per prompt token, so a 20-token prompt reads the whole model 20 times (244 GiB, 13
-   minutes). Each layer should process all prompt positions in one pass — one read,
-   many tokens. This is the single largest speed win available and it is a *correctness of
-   design* issue, not an optimisation.
-2. **No K-quant support.** `math::decode` handles F32/F16/BF16 only and
-   `Model::open_full` rejects anything else. A Q4_K_M 12B is ~6.5 GB and fits in RAM —
-   which would change the whole speed picture. This is why the owner's earlier llama.cpp
-   run (Qwen2.5 14B Q4_K_M, ~2.4 tok/s) was faster than anything Stratum can do yet.
-3. **`rope_freqs.weight` ignored** — see §10 A.
-4. **No MoE routing code at all.** No router, no expert selection, no expert-level
-   prefetch. Relevant because MoE is the architecture class where this engine's design
-   should win: a token reads only the experts it routes to. DeepSeek and Qwen MoE use it.
-5. **No chat interface.** There is no `stratum chat`. `generate` is a one-shot command.
-   The owner explicitly asked for an interactive terminal chat where he types a question
-   and the model answers in English. That is a hard deliverable (§1).
-6. **KV cache.** `KvCache` allocates `max_len × kv_dim` f32 for all 48 layers — 84 MiB at
-   128 tokens. At the 131072 context the model allows it would be enormous; it will need
-   to become paged or sliding-window-aware per layer.
-7. **Tier throughput.** §7.3 read at 469 MB/s where §7.2 managed 744 MB/s. Pinning helped
-   the arithmetic but the tiered path is not overlapping reads with compute well
-   (waiting on disk 62%). Worth measuring once correctness is fixed.
-
----
-
-## 13. Environment gotchas that cost hours
-
-- **The server hostname changes on restart.** `cs-01ma1war6z44graggbnchkdt9w` became
-  `cs-01ma2awfnx9v4bzrfmetv5htjy`. After a change, SSH fails with
-  `Host key verification failed` or `Permission denied (publickey)`. Use the
-  `StrictHostKeyChecking=no` + `UserKnownHostsFile=/dev/null` pair from §3.
-- **A tarball upload can silently not land.** Once a `tar xzf` extracted a stale file
-  because the earlier `scp` had failed and the error was swallowed. Always `md5sum` the
-  tarball on both ends before extracting, and prove the source refreshed (e.g.
-  `grep -c "" src/tokenizer.rs` or `grep -c chat_prompt src/*.rs`).
-- **Never `rm -rf src` before the new copy arrives.** That was done once and the server
-  copy was lost mid-edit; it was recovered from local.
-- **`/tmp` is swept** — test fixtures must not live there.
-- **`llama.cpp` reference run never produced output.** Two attempts, 600 s timeout each,
-  stuck at "Loading model..." — no reference comparison exists for this file/prompt. If
-  the next AI can get llama.cpp to emit a completion for the same prompt, that is an
-  extremely valuable ground truth: same file, same prompt, compare logits or at least
-  text. **Do not assume it is impossible — it simply has not been made to work yet.**
-- **Discord/Notes on process**: long runs are minutes long. `timeout 600` on an SSH
-  command that needs 13 minutes will kill the wrapper, not the remote job. Use `nohup`
-  on the remote side and a short polling command.
-
----
-
-## 14. The previous AI's mistakes — read so you do not repeat them
-
-The owner asked for these to be included. They are accurate and they are the reason he is
-short-tempered about this project.
-
-1. **Reported prompt token IDs as if they were generated tokens.** He had asked whether
-   the model replied; the answer given was a list of input IDs.
-2. **Quoted tokens/sec measured on a broken forward pass.** Numbers from a pass that
-   output `<pad>` were presented as performance results.
-3. **Declared a 750 MB/s "physics ceiling"** before testing parallel reads. The number was
-   roughly right; the claim was not tested. He called this out and required the parallel
-   test.
-4. **Built tiering late.** He had to say "combine both RAM and storage" more than once
-   before it was built, while 13 GB of RAM sat idle holding 2.9 MB of norms.
-5. **Asked "should we continue?"** after he had already said continue.
-6. **Went silent.** He had to ask "have you done with everything… I don't understand what
-   you are doing please."
-7. **Led with "it can't be done"** instead of researching, repeatedly. His response:
-   "you only came up with I cannot it cannot we can't be able to do it… don't waste my
-   credit anymore."
-8. **Claimed the chat template would fix the output.** It did not. It was a necessary fix
-   and it was verified correct, but it was presented with more confidence than the
-   evidence supported, and the run came back with ` فعل` six times. **State confidence
-   honestly: the template is verified; the forward pass is not fixed.**
-
-What he actually wants from you, in his framing: a system he can talk to in English, that
-runs a big model on machine small enough that it does not fit, using storage and RAM
-together, faster than it currently is — and a straight account of what is measured versus
-what is hoped.
-
----
-
-## 15. Exact state at handoff
-
-Local repo `project/stratum`:
-
-```
-a09c9cf  Apply the Gemma 4 chat template instead of raw text      <- NOT pushed
-56ac03a  Fix GGUF data offset alignment, which produced NaN      <- on GitHub (main HEAD)
-43253ef  Tiered weight storage: pin layers in RAM, stream the rest
-819d886  GGUF parser, compute kernels, and prefetch pipeline
-4fd748d  Merge remote-tracking branch 'gh/main'
-016f89b  Direct I/O layer and cold storage benchmark
-```
-
-- GitHub `refs/heads/main` is at `56ac03a` (verified with `git ls-remote`).
-- `a09c9cf` and everything after it is local only, because no GitHub token is available.
-- Server `/home/zeus/stratum` was last synced with the tree at `a09c9cf` plus two extra
-  tokenizer tests (35 tests pass there). It is not a git checkout you can rely on — treat
-  local as the source of truth and sync by tarball with an md5 check.
-- **SSH was refusing the key again at the moment of handoff** (`Permission denied
-  (publickey)`). The last confirmed working state was: server built, tests pass, the run
-  in §7.4 completed.
-- Nothing is running. No background job is left on the box.
-
----
-
-## 16. The owner's ideas, in the order he gave them
-
-He asked that these be remembered individually. Preserve them.
-
-1. Build our own inference engine instead of abandoning the smart model for a faster one.
-2. If a model cannot fit in RAM, program our own form of RAM out of storage.
-3. Storage is abundant — use it rather than treating it as scarce.
-4. Combine RAM and storage to work together: when 32 GB is needed and only 15 GB is
-   available, the rest comes from storage, so RAM still makes replies faster.
-5. Treat storage as a bucket with a guaranteed delivered amount, not a fragile pipeline —
-   a provider throttling must not break the whole system.
-6. The engine must answer in plain English conversation, never token IDs, like a chat
-   system.
-7. Solve the token-speed problem by doing the research rather than declaring it impossible.
-8. Never assert a hardware limit before it has actually been run and measured.
-9. Give him commands he can run himself and paste the output back.
-10. Explain plainly what is being built and where it stands instead of working silently.
-11. Fix correctness bugs before producing more speed numbers.
-12. Keep pushing the work to GitHub so it is published.
-
----
-
-## 17. One-paragraph summary for the next AI
-
-Stratum is a Rust engine that streams a 23 GB Gemma 4 12B BF16 GGUF from a 737 MB/s disk
-with as much as 11.82 GiB pinned in a 16 GB machine's RAM, so a model that does not fit
-can still run. It parses, tokenizes, tiers and streams correctly, and 35 tests pass. Its
-generated text is wrong: one token repeated, `[136511 × 6]`, with a correctly formatted
-Gemma 4 prompt and all-finite activations. The cheapest untested suspects, in order, are
-the ignored `rope_freqs.weight` table, the head-geometry derivation, the tied V, and a
-possible missing `+1` in Gemma's RMSNorm — and `tools/probe_norms.py` answers the last
-two plus the geometry in seconds, and has not been run yet. After correctness, the big
-wins are batched prefill (a 20-token prompt currently reads the model 20 times) and
-K-quant support (a Q4_K_M 12B is 6.5 GB and would fit in RAM). Report only what is
-measured, never announce an impossibility before testing it, and never call token IDs an
-answer.
+The trait contract must state whether concurrent reads are safe, whether reads may block, how cancellation is handled, and whether range alignment is required. Prefer a request/cancellation context or an async interface only when the chosen runtime requires it; do not add an async ecosystem by assumption. The mock must implement the same observable semantics as production sources.
+
+### 2. Operation and tile planner
+
+The planner translates model operations into the exact weight ranges and scratch requirements for a computation. It must not assume that one whole transformer layer is the smallest schedulable unit. An operation plan should record, at minimum:
+
+- stable operation ID and operation kind;
+- model/tensor identity and input/output shapes;
+- byte ranges required, including quantization scales or metadata when applicable;
+- chosen tile dimensions and any alignment constraints;
+- dependencies and execution order;
+- expected workspace bytes and output bytes;
+- whether a range may be reused by another operation/request.
+
+The planner's first supported operation can be a tiled matrix-vector multiply with synthetic dimensions. For a tile larger than the configured buffer, split it into smaller ranges while preserving mathematical results. Reject an impossible plan with a typed, actionable error; never hide the problem by allocating an arbitrarily large vector.
+
+Keep the planner independent of storage implementation. It receives metadata and a budget, and produces a deterministic plan. A local-file source and a future object-store source should be able to execute the same plan.
+
+### 3. Bounded reusable buffer pool and backpressure
+
+A `BufferPool` owns a fixed number of reusable buffers of a configured maximum size. A caller obtains a lease before starting a read. The lease gives exclusive access to its buffer and returns the slot to the pool on drop, including error or cancellation paths.
+
+The total pool allocation must be explicit: `buffer_count × aligned_buffer_capacity`, plus documented metadata. Track actual aligned capacity, not only requested payload length. If there are `N` slots, at most `N` leases can exist. A producer with no available lease waits, yields, or returns cancellation; it does not allocate a second untracked buffer. This is backpressure. Pool exhaustion is normal flow control, not a crash.
+
+The first implementation should have a fixed-size pool. If variable-sized slabs or multiple size classes are later needed, each class must have a declared maximum and all classes must roll up to one enforceable byte budget. A request larger than a slot must be tiled or refused explicitly. Do not return `Vec<u8>` allocations from each pipeline step as the new steady state.
+
+Buffer safety rules:
+
+- A leased mutable buffer has one owner at a time.
+- Do not let an executor retain a view past lease release.
+- Release the lease after compute has consumed the tile, not merely after I/O completes.
+- I/O errors, executor errors, dropped requests, and shutdown all release leases.
+- Provide counters for capacity, leased slots, waiters, wait time, bytes read, and high-water mark.
+
+### 4. Compute endpoint
+
+An `ExecutionEndpoint` consumes a plan, input activations, and one or more leased weight tiles, then produces output activations or logits. It must not decide where the weights are stored or bypass the planner and silently read an entire model.
+
+Implement a simple CPU endpoint first. Its purpose is to prove the interface and result correctness against a small deterministic reference, not to optimize the full Gemma implementation. Future CPU kernels, accelerators, or remote execution can implement the same contract if required. Keep storage failures distinct from compute failures so they can be diagnosed and tested separately.
+
+### 5. Runtime pipeline
+
+The initial execution loop is:
+
+1. Load bounded model metadata and an index. Do not read every weight into RAM during model open.
+2. Encode the prompt using the selected model's tokenizer/template.
+3. Ask the planner for the next operation and its weight tiles.
+4. Acquire a buffer lease before issuing I/O. If no slot is free, apply backpressure.
+5. Read the exact planned byte range into the lease. Validate the requested byte count.
+6. Pass the tile and current activations to the compute endpoint.
+7. Store the resulting activation/KV state under its own explicit policy.
+8. Release the weight lease as soon as the compute endpoint no longer needs the tile.
+9. Continue in dependency order. For decode, sample from the final logits, decode the token, and then plan the next autoregressive step.
+10. Propagate cancellation and errors without leaking buffers or leaving a request in an invalid state.
+
+The planner may schedule a later tile early when it can do so without exceeding the pool budget. Prefetch must be controlled by available leases and a bounded queue. A larger prefetch depth may improve overlap but must never cause hidden memory growth.
+
+### 6. Memory accounting
+
+Define budgets separately and report them. At minimum, distinguish:
+
+- model bytes resident in durable storage;
+- optional weight cache or pinned-weight budget;
+- I/O/compute buffer-pool budget;
+- activations and kernel scratch;
+- KV-cache budget;
+- metadata, tokenizer, and runtime overhead.
+
+A configured buffer-pool cap is not the same as a total process-RAM cap. The runtime should report estimated and observed use for each category, and enforce caps for categories it owns. Do not claim “only one screen of RAM is required” or that RAM is unused. Do not make a full weight copy in RAM just to simplify the first implementation.
+
+A later cache can retain frequently reused tiles or whole tensors when memory is available. Caching is an optimization, not the definition of the engine. Eviction must not invalidate a live lease. Any cache must have a declared byte budget and measurable hit rate.
+
+### 7. Scheduling and batching
+
+Single-request correctness comes before multi-request throughput. The first scheduler can process one request deterministically. A later scheduler can group compatible requests at the same model operation so a fetched tile is used for several requests. It must retain per-request activation/KV state, preserve output ordering, and handle cancellation/fairness.
+
+Do not claim that adding users is “almost free.” It may amortize weight reads, but computation, activations, KV storage, and queueing still grow. Measure throughput and per-request latency across batch sizes. Define limits for queued requests and retained request state.
+
+### 8. User-facing generation and API
+
+CLI chat and an OpenAI-compatible HTTP endpoint are delivery layers on top of a correct engine. They are important eventual outcomes, but they do not replace the storage/planner/executor work. Keep token IDs internally for sampling and debugging; user-facing output must decode tokens to text and show a clear completion/error status.
+
+The current CLI's `generate` command is one-shot. An interactive `chat` command and a server may be added after the engine can run a mock end-to-end path and a selected model path. Do not start the rebuild by writing a web UI or server wrapper.
+
+## Proposed file-by-file implementation map
+
+Preserve small, validated pieces of the current prototype where practical. Introduce the new contracts in a way that allows old and new paths to coexist during migration. Avoid a one-commit rewrite that makes it impossible to identify which layer broke.
+
+| File or module | Planned responsibility |
+|---|---|
+| `src/storage/mod.rs` (new) | Public storage contract, range type, storage errors, shared source API. |
+| `src/storage/mock.rs` (new) | Deterministic mock source and fault injection for short read, delay, and failure tests. |
+| `src/storage/file.rs` (new) | Local-file range source; uses direct I/O when appropriate and normalizes exact-read semantics. |
+| `src/storage/gguf.rs` (new, after basic source) | Adapter from `Gguf` tensor metadata to byte ranges. |
+| `src/buffer_pool.rs` (new) | Fixed byte-accounted pool, aligned buffers where required, leases, backpressure, cancellation-safe return, counters. |
+| `src/planner.rs` (new) | Operation/tile planning, range validation, workspace estimates, deterministic tiling. |
+| `src/executor.rs` (new) | `ExecutionEndpoint` contract and initial reference CPU endpoint. |
+| `src/scheduler.rs` (later) | Bounded request queue, fairness/cancellation, compatible operation batching, tile reuse. Do not implement before the one-request path. |
+| `src/gguf.rs` | Retain GGUF parser and tests; expose stable metadata/range APIs as needed. Avoid a full parser rewrite unless tests reveal a concrete gap. |
+| `src/io.rs` | Keep low-level direct I/O and alignment mechanics behind the file-source adapter. Review the assumptions and errors; it is not the public storage API. |
+| `src/pipeline.rs` | Migrate from whole-layer `Vec<u8>` chunks to planner tasks and leased tiles. Remove old path only after equivalent tests pass. |
+| `src/tier.rs` | Replace or reframe static sequential whole-layer pinning as a bounded cache/residency policy. Keep it out of the core storage-source contract. |
+| `src/model.rs` | Gradually separate Gemma 4 graph execution from core runtime. Do not let this file own storage setup, global memory limits, scheduling, and API behavior. |
+| `src/architectures/gemma4.rs` (new, later) | Gemma 4 metadata/operation mapping and validated graph semantics, isolated from generic runtime. |
+| `src/math.rs` | Preserve CPU reference kernels and test them with known small inputs. Kernel optimization follows correctness. |
+| `src/tokenizer.rs` | Preserve tokenizer/chat-template behavior and the `add_space_prefix` regression tests from `e35c96a`. Do not reopen this issue without new contrary evidence. |
+| `src/bench.rs` | Retain storage microbenchmarks; add repeatable buffer/pipeline/end-to-end measurements with clear labels. |
+| `src/main.rs` | Keep CLI routing thin. Add commands only after library interfaces exist. |
+| `Cargo.toml` | Add dependencies only when a specific requirement needs one. The current project is a small Rust binary with `libc`; do not add a runtime stack by default. |
+| `README.md` | Reconcile its stale status/roadmap after a new milestone lands. It currently contradicts the source tree. |
+| `tools/probe_norms.py` | Leave as an optional diagnostic. It is not part of the first architecture milestone. |
+
+Names are proposals for clean boundaries, not permission to move every file before the first test. The existing repository is small. First establish the contracts with minimal new modules. Refactor model-specific code only as the vertical slice requires.
+
+## Build plan: small vertical slices with a clear purpose
+
+Each milestone must leave `main` buildable. Every task below advances the requested architecture. No task requires a full model download or a long inference run.
+
+### Milestone 0 — record the current baseline
+
+- Confirm the working tree is clean and `main` is at the current GitHub commit.
+- Record the existing test/build result if the Rust toolchain is available.
+- Preserve the existing source and behavior; do not use model output as the success criterion for this architecture-only baseline.
+- Keep this handoff as the specification and update it when implementation decisions change.
+
+**Purpose:** Start from the selected repository and avoid mixing local-only edits or stale facts into the rebuild.
+
+### Milestone 1 — storage contract plus deterministic mock
+
+- Add the `WeightSource` contract, a range type, and typed errors.
+- Implement a mock source backed by a small byte array with exact range reads.
+- Test a normal read, a boundary read, an invalid range, a short/failing source, and concurrent reads if concurrency is part of the trait contract.
+- Keep GGUF and the current pipeline untouched in this milestone.
+
+**Purpose:** Prove that storage can be replaced and failure-tested without a real model or machine-specific path.
+
+### Milestone 2 — reusable pool and hard bound
+
+- Add a configurable fixed pool with leases and automatic slot return.
+- Have the mock source fill a lease; do not allocate per operation.
+- Test that no more than the configured number of leases can be live.
+- Test that a waiter blocks or returns the documented backpressure result when the pool is exhausted and proceeds after a lease is dropped.
+- Inject read errors, cancellation, and executor errors. Verify all paths return leases.
+- Test memory high-water stays at or below the declared aligned capacity as the synthetic input size grows. Larger inputs must create more planned tiles, not larger untracked buffers.
+
+**Purpose:** Demonstrate the core promise that input/model growth cannot make the transfer-buffer memory grow without bound.
+
+### Milestone 3 — operation planner and tile limits
+
+- Define a minimal operation description and exact weight ranges.
+- Plan one representative tiled operation from synthetic metadata.
+- Verify deterministic plans, no gaps or overlaps in required ranges, alignment behavior, and explicit failure if metadata is inconsistent.
+- Test an operation larger than one buffer and confirm it is split into bounded tiles.
+
+**Purpose:** Replace “read a layer because it is a layer” with “read the ranges this computation needs.”
+
+### Milestone 4 — CPU endpoint and one complete synthetic vertical slice
+
+- Implement one representative CPU operation through `WeightSource → planner → pool lease → read → ExecutionEndpoint → release`.
+- Compare output to a tiny independently computed reference with exact or documented floating-point tolerance.
+- Add counters for planned/read bytes, pool occupancy, waiting/backpressure, execution time, and result status.
+- Keep the existing Gemma model path separate. Do not claim model inference works because a synthetic matvec works.
+
+**Purpose:** Prove the new architecture's data flow end to end without spending credits or minutes on a large model.
+
+### Milestone 5 — GGUF/file adapter and compatibility layer
+
+- Adapt current `Gguf` tensor offsets to `WeightSource` ranges.
+- Keep the current `DirectFile` implementation as one backend and validate exact reads against a regular test fixture.
+- Add tests for tensor range mapping, alignment edges, EOF, and adapter errors.
+- Port one existing model operation through the new pipeline while leaving the old path available for comparison.
+
+**Purpose:** Connect the mock-proven architecture to the repository's actual model storage without another broad rewrite.
+
+### Milestone 6 — model graph integration and correctness gate
+
+- Choose a model path available to the owner and map its operations into the planner. Start with one operation at a time.
+- Compare logits or intermediate outputs against a known reference using identical token IDs and identical model weights. State which exact stage is compared.
+- Keep the old repeated-token issue as a separate correctness work item. Do not present the architecture milestones as fixing it unless the comparison proves that.
+- Add prompt-prefill batching only after one-token execution is validated through the new runtime.
+
+**Purpose:** Integrate a real model safely, with a small, actionable discrepancy if something is wrong.
+
+### Milestone 7 — bounded inference state, cache, and performance work
+
+- Account for weight pool, scratch, activations, KV state, optional cache, and metadata separately.
+- Add explicit context and KV-cache limits. Investigate paged/sliding-window KV only with architecture-specific correctness tests.
+- Measure cold and warm sources, tile size, read overlap, pool occupancy, compute share, request latency, and tokens per second.
+- Tune cache policy and prefetch depth from those measurements.
+
+**Purpose:** Make performance claims from the new end-to-end path, not from disk bandwidth alone.
+
+### Milestone 8 — scheduler, multi-request batching, and API
+
+- Add a bounded request queue and per-request state.
+- Batch compatible operations only when the scheduler can preserve each request's outputs and cancellation behavior.
+- Measure both aggregate throughput and per-request latency at several concurrency levels.
+- Add interactive CLI chat and then an OpenAI-compatible API as wrappers over the same runtime.
+- Add model downloading/management only after model artifact format and storage adapters are stable.
+
+**Purpose:** Deliver the usable service after the engine's memory, correctness, and single-request behavior are proven.
+
+## Acceptance criteria for the first architecture milestone
+
+The first meaningful implementation is complete only when all of these are true in the selected GitHub repository:
+
+1. A mock source can provide arbitrary requested ranges without loading a real model.
+2. The planner turns a synthetic operation into bounded byte ranges/tiles.
+3. The pool has a declared upper bound in bytes and buffer count.
+4. A held set of leases prevents additional reads from allocating more buffers; the producer applies backpressure.
+5. Every success, error, cancellation, and dropped-work path releases its lease.
+6. Increasing synthetic model size increases the number of tiles or runtime, not the configured maximum pool memory.
+7. At least one CPU operation executes through the same planned/read/leased path and matches a small reference result.
+8. Tests exercise limits and failures, not only the happy path.
+9. The old pipeline and model path are not silently described as having been replaced before migration is complete.
+10. The changes and tests are committed and visible in `Asaphis/stratum-engine`; the final rebuild is integrated on `main`.
+
+Do not make tokens-per-second an acceptance criterion for the mock milestone. Do not infer end-to-end speed from a storage-only benchmark.
+
+## Performance model and measurements to keep separate
+
+For a dense model, a decode step may need weight values from across many layers. The amount fetched depends on the model representation, what is cached, which operation tiles are needed, and whether work is batched. The lower bound from storage time is related to bytes transferred divided by measured throughput. Actual response time also includes queueing, request setup, compute, synchronization, token sampling, and any storage latency not overlapped with useful work.
+
+Report these separately:
+
+- storage-only sequential and random range throughput, read-size distribution, and latency percentiles;
+- bytes planned and bytes actually read per operation and token;
+- cache hits and misses, if a cache exists;
+- buffer count, aligned capacity, live bytes, high-water mark, and backpressure wait;
+- time waiting for storage, time in compute, total request wall time;
+- prompt-prefill latency separately from decode latency;
+- generated tokens per second and total answer latency on a named model/hardware;
+- batch throughput and per-request latency separately.
+
+Historical measurements in the old handoff are not automatically current. The previous document listed cold I/O rates around 737–740 MB/s and page-cache reads around 5.1 GB/s on a four-vCPU, 16-GB machine, plus a 23.8-GB GGUF model. Treat those as historical measurements for that machine and setup, not universal constants or proof that the new architecture has the same speed. Re-run a measurement only when it helps answer a concrete design decision and the required environment is available.
+
+## Model and inference facts worth carrying forward
+
+The old handoff described a Gemma 4 12B instruction-tuned BF16 GGUF test file, 48 layers, a 262,144-token vocabulary, 3,840 embedding width, and 667 tensors. It recorded a file size of 23,832,066,272 bytes. Those facts are useful when the owner chooses to integrate that model; they are not prerequisites for Milestones 1–4.
+
+The old implementation only accepts F32/F16/BF16 tensor types in `Model::open_full`. It does not implement quantized GGUF tensor types, MoE expert routing, an OpenAI server, or multiple model families. The current `model.rs` allocates an f32 KV cache sized by context and advances one token per forward call. The old handoff measured prompt prefill by invoking a full forward pass per prompt token. These are known limits of the current prototype, not requirements to retain in the new core.
+
+A former handoff listed hypotheses about RoPE, attention geometry, tied K/V, and RMSNorm for the repeated-token output. Those were hypotheses for the old Gemma forward path, not established root causes. Do not copy them into the new storage-architecture task list as confirmed bugs. If that numerical issue is revisited later, require a reference comparison with identical token IDs and report the first verified divergence. It is not a blocker for mock-backed storage architecture work.
+
+## Work discipline for every AI or engineer
+
+Before coding, read this document and the current GitHub files it names. Then state the next bounded task in plain language: what will change, why it advances the requested architecture, which files are involved, and which tests will prove it. Do not ask the owner to restate the goal or repeat choices already recorded here.
+
+During implementation:
+
+- Work in `Asaphis/stratum-engine`; fetch the latest `main` before editing.
+- Keep each change small enough to review and test.
+- Do not overwrite concurrent commits. Check the latest remote revision before publishing; resolve conflicts rather than force-pushing.
+- Avoid modifying production systems or unrelated repositories.
+- Do not store credentials, tokens, private SSH keys, machine usernames, hostnames, or private infrastructure access details in this document or the repository.
+- Do not spend model-run credits on a diagnostic that is not required for the current milestone.
+- Do not silently change the target architecture because a quick prototype is easier.
+
+After each task, report:
+
+1. The exact repository and branch.
+2. The commit SHA before and after, if a commit was made.
+3. The files changed.
+4. The commands/tests actually run and their results.
+5. Whether the work is on GitHub and whether it is on `main`.
+6. What remains, in terms of the acceptance criteria above.
+
+## Decision log
+
+- **Selected repository:** `Asaphis/stratum-engine`; its `main` branch is the source of truth.
+- **Current design direction:** rebuild around storage-backed weights, an operation/tile planner, bounded reusable buffers with backpressure, and an execution endpoint. Add request scheduling and API later.
+- **First test environment:** synthetic mock source and CPU reference endpoint. No large-model inference run is needed to establish the first architecture contracts.
+- **Current prototype:** keep only where it cleanly serves the new contracts. It is acceptable to replace old implementation pieces when they conflict with the target, while retaining a buildable progression and tests.
+- **Performance:** measure after correctness and bounded memory are established; no unsupported speed guarantee.
+- **Status of this document:** architecture and implementation plan. It is not evidence that the new interfaces or milestones have been implemented.
