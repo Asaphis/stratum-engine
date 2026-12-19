@@ -475,6 +475,7 @@ impl Qwen3MoeRuntime {
         meta: &TensorMeta,
         x: &[f32],
         threads: usize,
+        pinned: bool,
     ) -> Result<Vec<f32>, InferenceError> {
         let (out, stats) = run_matvec_stats_parallel(
             source.source(),
@@ -486,7 +487,7 @@ impl Qwen3MoeRuntime {
             threads,
         )
         .map_err(InferenceError::from)?;
-        counters.add_matvec(&stats);
+        counters.add_matvec_from(&stats, pinned);
         Ok(out)
     }
 
@@ -498,6 +499,7 @@ impl Qwen3MoeRuntime {
         meta: &TensorMeta,
         inputs: &[&[f32]],
         threads: usize,
+        pinned: bool,
     ) -> Result<Vec<Vec<f32>>, InferenceError> {
         let (outs, stats) = run_matvec_batch_stats_parallel(
             source.source(),
@@ -509,7 +511,7 @@ impl Qwen3MoeRuntime {
             threads,
         )
         .map_err(InferenceError::from)?;
-        counters.add_matvec(&stats);
+        counters.add_matvec_from(&stats, pinned);
         Ok(outs)
     }
 
@@ -528,6 +530,7 @@ impl Qwen3MoeRuntime {
             &meta,
             x,
             self.threads,
+            true,
         )
     }
 
@@ -550,6 +553,7 @@ impl Qwen3MoeRuntime {
             &meta,
             inputs,
             self.threads,
+            true,
         )
     }
 
@@ -565,7 +569,8 @@ impl Qwen3MoeRuntime {
         x: &[f32],
     ) -> Result<Vec<f32>, InferenceError> {
         let meta = self.expert_meta(name, expert)?;
-        let source = if self.expert_pinned[layer][kind][expert] {
+        let pinned = self.expert_pinned[layer][kind][expert];
+        let source = if pinned {
             &self.pinned
         } else {
             &self.streamed
@@ -578,6 +583,7 @@ impl Qwen3MoeRuntime {
             &meta,
             x,
             self.threads,
+            pinned,
         )
     }
 
@@ -593,7 +599,8 @@ impl Qwen3MoeRuntime {
         inputs: &[&[f32]],
     ) -> Result<Vec<Vec<f32>>, InferenceError> {
         let meta = self.expert_meta(name, expert)?;
-        let source = if self.expert_pinned[layer][kind][expert] {
+        let pinned = self.expert_pinned[layer][kind][expert];
+        let source = if pinned {
             &self.pinned
         } else {
             &self.streamed
@@ -606,6 +613,7 @@ impl Qwen3MoeRuntime {
             &meta,
             inputs,
             self.threads,
+            pinned,
         )
     }
 

@@ -396,6 +396,7 @@ fn cmd_infer(args: &[String]) -> ExitCode {
         }
     };
     println!("  model     {}", rt.model_summary());
+    println!("  pinned    {}", rt.pin_summary());
     println!("  prompt    {prompt:?}");
     println!();
 

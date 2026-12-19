@@ -91,6 +91,10 @@ pub struct PerfCounters {
     pub prefill_us: u64,
     /// Wall time spent in decode forwards, in microseconds.
     pub decode_us: u64,
+    /// Bytes served from pinned (page-cache) weights.
+    pub pinned_read_bytes: u64,
+    /// Bytes served from streamed (storage) weights.
+    pub streamed_read_bytes: u64,
 }
 
 impl PerfCounters {
@@ -101,6 +105,17 @@ impl PerfCounters {
         self.bytes_read += s.bytes_read;
         self.storage_us += s.storage_us;
         self.compute_us += s.compute_us;
+    }
+
+    /// Merge one matvec's stats, attributing its bytes to the source class
+    /// it was served from: page-cache-pinned weights or streamed weights.
+    pub fn add_matvec_from(&mut self, s: &MatVecStats, pinned: bool) {
+        self.add_matvec(s);
+        if pinned {
+            self.pinned_read_bytes += s.bytes_read;
+        } else {
+            self.streamed_read_bytes += s.bytes_read;
+        }
     }
 
     /// Weight bytes read per decode token so far; 0.0 before any decode.
@@ -137,6 +152,16 @@ impl fmt::Display for PerfCounters {
         writeln!(f, "matvecs          {}", self.matvecs)?;
         writeln!(f, "tiles            {}", self.tiles)?;
         writeln!(f, "bytes read       {}", self.bytes_read)?;
+        writeln!(
+            f,
+            "  from pinned RAM {:.0}",
+            self.pinned_read_bytes
+        )?;
+        writeln!(
+            f,
+            "  from storage     {:.0}",
+            self.streamed_read_bytes
+        )?;
         writeln!(f, "storage time     {:.2} ms", self.storage_us as f64 / 1000.0)?;
         writeln!(f, "compute time     {:.2} ms", self.compute_us as f64 / 1000.0)?;
         writeln!(f, "storage share    {:.1}%", self.storage_share() * 100.0)?;

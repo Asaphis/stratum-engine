@@ -327,7 +327,7 @@ impl LlamaRuntime {
             self.threads,
         )
         .map_err(InferenceError::from)?;
-        self.counters.add_matvec(&stats);
+        self.counters.add_matvec_from(&stats, self.cached);
         Ok(out)
     }
 
@@ -347,7 +347,7 @@ impl LlamaRuntime {
             self.threads,
         )
         .map_err(InferenceError::from)?;
-        self.counters.add_matvec(&stats);
+        self.counters.add_matvec_from(&stats, self.cached);
         Ok(outs)
     }
 
