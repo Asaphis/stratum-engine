@@ -12,7 +12,7 @@
 //! synthetic tensors against an independent reference.
 
 use crate::accounting::MatVecStats;
-use crate::buffer_pool::BufferPool;
+use crate::buffer_pool::{BufferPool, Lease};
 use crate::math;
 use crate::planner::{OpKind, PlanError, Planner, PlannedOp, TensorMeta};
 use crate::storage::{StorageError, WeightSource};
@@ -291,6 +291,10 @@ pub fn run_matvec_stats_parallel(
     let out_elements = op.output_elements as usize;
     let workers = threads.max(1).min(op.tiles.len().max(1));
     let chunk_len = op.tiles.len().div_ceil(workers);
+    // The pipeline holds two slots per worker: one being computed, one
+    // being read ahead. A pool too small for that falls back to the
+    // sequential path rather than deadlocking on acquire.
+    let pipelined = pool.slot_count() >= workers * 2;
 
     let mut stats = MatVecStats {
         tiles: op.tiles.len() as u64,
@@ -312,18 +316,110 @@ pub fn run_matvec_stats_parallel(
                     scope.spawn(move || {
                         let mut local = vec![0f32; out_elements];
                         let mut stats = MatVecStats::default();
-                        for tile in chunk {
-                            let mut lease = pool.acquire();
-                            let len = tile.range.len as usize;
-                            let t_read = std::time::Instant::now();
-                            source.read_exact_at(tile.range.offset, lease.as_mut_slice(len))?;
-                            stats.storage_us += t_read.elapsed().as_micros() as u64;
-                            let t_compute = std::time::Instant::now();
-                            endpoint.execute(op, tile, lease.as_slice(len), input, &mut local)?;
-                            stats.compute_us += t_compute.elapsed().as_micros() as u64;
-                            drop(lease);
+
+                        if chunk.len() <= 1 || !pipelined {
+                            for tile in chunk {
+                                let mut lease = pool.acquire();
+                                let len = tile.range.len as usize;
+                                let t_read = std::time::Instant::now();
+                                source
+                                    .read_exact_at(tile.range.offset, lease.as_mut_slice(len))?;
+                                stats.storage_us += t_read.elapsed().as_micros() as u64;
+                                let t_compute = std::time::Instant::now();
+                                endpoint.execute(op, tile, lease.as_slice(len), input, &mut local)?;
+                                stats.compute_us += t_compute.elapsed().as_micros() as u64;
+                                drop(lease);
+                            }
+                            return Ok((local, stats));
                         }
-                        Ok((local, stats))
+
+                        // Pipelined: a reader thread fills the next tile's
+                        // slot while this thread computes the current one,
+                        // so a worker's disk wait and compute overlap. The
+                        // extra slot is taken with `try_acquire` after the
+                        // compute, so a contended pool degrades to the
+                        // sequential path instead of deadlocking.
+                        let (job_tx, job_rx) =
+                            std::sync::mpsc::channel::<(u64, usize, Lease)>();
+                        let (fill_tx, fill_rx) =
+                            std::sync::mpsc::channel::<(Lease, Result<u64, SliceError>)>();
+                        scope.spawn(move || {
+                            for (offset, len, mut lease) in job_rx {
+                                let t_read = std::time::Instant::now();
+                                let res = source
+                                    .read_exact_at(offset, lease.as_mut_slice(len))
+                                    .map(|_| t_read.elapsed().as_micros() as u64)
+                                    .map_err(SliceError::Storage);
+                                if fill_tx.send((lease, res)).is_err() {
+                                    break;
+                                }
+                            }
+                        });
+
+                        let outcome: Result<(), SliceError> = (|| {
+                            let mut cur: Option<Lease> = None;
+                            let mut in_flight = false;
+                            for (i, tile) in chunk.iter().enumerate() {
+                                let len = tile.range.len as usize;
+                                // 1. The buffer for this tile: either the
+                                // read dispatched last iteration, or a
+                                // synchronous read now. A blocking acquire
+                                // only happens while this worker holds no
+                                // slot, so a contended pool can wait but
+                                // never deadlock.
+                                if in_flight {
+                                    let (lease, res) = fill_rx.recv().map_err(|_| {
+                                        SliceError::Storage(StorageError::Unavailable(
+                                            "tile reader exited unexpectedly".into(),
+                                        ))
+                                    })?;
+                                    stats.storage_us += res?;
+                                    cur = Some(lease);
+                                    in_flight = false;
+                                } else {
+                                    let mut lease = pool.acquire();
+                                    let t_read = std::time::Instant::now();
+                                    source.read_exact_at(
+                                        tile.range.offset,
+                                        lease.as_mut_slice(len),
+                                    )?;
+                                    stats.storage_us += t_read.elapsed().as_micros() as u64;
+                                    cur = Some(lease);
+                                }
+                                // 2. Hand the next tile to the reader before
+                                // computing, so its read overlaps this
+                                // compute. The spare slot is taken with
+                                // `try_acquire`: under contention the next
+                                // tile just falls back to a synchronous read.
+                                if i + 1 < chunk.len() {
+                                    if let Some(lease) = pool.try_acquire() {
+                                        let next = &chunk[i + 1];
+                                        job_tx
+                                            .send((
+                                                next.range.offset,
+                                                next.range.len as usize,
+                                                lease,
+                                            ))
+                                            .map_err(|_| {
+                                                SliceError::Storage(StorageError::Unavailable(
+                                                    "tile reader exited unexpectedly".into(),
+                                                ))
+                                            })?;
+                                        in_flight = true;
+                                    }
+                                }
+                                // 3. Compute this tile from its buffer.
+                                let lease = cur.as_ref().expect("current tile is filled");
+                                let t_compute = std::time::Instant::now();
+                                endpoint.execute(op, tile, lease.as_slice(len), input, &mut local)?;
+                                stats.compute_us += t_compute.elapsed().as_micros() as u64;
+                                cur = None;
+                            }
+                            Ok(())
+                        })();
+
+                        drop(job_tx);
+                        outcome.map(|_| (local, stats))
                     })
                 })
                 .collect();

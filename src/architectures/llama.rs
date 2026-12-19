@@ -263,7 +263,7 @@ impl LlamaRuntime {
             cfg,
             // One slot per worker so parallel tile reads never contend; the
             // declared bound stays `slots * 4 MiB`, constant as the model grows.
-            pool: BufferPool::new(threads.max(2), tile_bytes)
+            pool: BufferPool::new(threads.max(2) * 2, tile_bytes)
                 .map_err(|e| InferenceError::Unsupported(format!("buffer pool: {e}")))?,
             planner: Planner::new(tile_bytes as u64),
             kv_cache,
@@ -992,7 +992,7 @@ pub(crate) mod tests {
     fn memory_report_covers_every_category() {
         let (p, rt, _w) = open_synthetic("report");
         let r = rt.memory_report();
-        let slots = rt.threads.max(2) as u64;
+        let slots = (rt.threads.max(2) * 2) as u64;
         assert_eq!(r.weight_pool_bytes, slots * 4 * 1024 * 1024);
         let kv = (LAYERS * CONTEXT * rt.cfg.kv_dim() * 2 * 4) as u64;
         assert_eq!(r.kv_state_bytes, kv);

@@ -269,7 +269,7 @@ impl Qwen3MoeRuntime {
             streamed,
             tokenizer,
             cfg,
-            pool: BufferPool::new(threads.max(2), tile_bytes)
+            pool: BufferPool::new(threads.max(2) * 2, tile_bytes)
                 .map_err(|e| InferenceError::Unsupported(format!("buffer pool: {e}")))?,
             planner: Planner::new(tile_bytes as u64),
             kv_cache,
