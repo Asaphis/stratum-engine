@@ -262,13 +262,50 @@ impl Planner {
         tensor: &TensorMeta,
         source_len: u64,
     ) -> Result<PlannedOp, PlanError> {
+        self.plan_matvec_impl(tensor, source_len, self.slot_capacity)
+    }
+
+    /// Plan `y = W·x` sized for `threads` compute workers.
+    ///
+    /// A tensor smaller than one slot would otherwise be a single tile —
+    /// one worker, no compute parallelism — so its tile capacity is the
+    /// tensor's bytes divided across the workers, floored at
+    /// [`Self::MIN_SPLIT_CAPACITY`] so per-tile overhead cannot dominate.
+    /// Large tensors keep the full slot capacity.
+    pub fn plan_matvec_for_threads(
+        &mut self,
+        tensor: &TensorMeta,
+        source_len: u64,
+        threads: usize,
+    ) -> Result<PlannedOp, PlanError> {
+        let total = tensor.total_bytes()?;
+        let capacity = if threads <= 1 {
+            self.slot_capacity
+        } else {
+            let split = total / threads as u64;
+            let floor = Self::MIN_SPLIT_CAPACITY.min(self.slot_capacity);
+            split.clamp(floor, self.slot_capacity)
+        };
+        self.plan_matvec_impl(tensor, source_len, capacity)
+    }
+
+    /// Smallest tile worth issuing to a worker: below this, per-tile costs
+    /// (planning, leasing, pre-sums) outweigh the compute they carry.
+    const MIN_SPLIT_CAPACITY: u64 = 256 * 1024;
+
+    fn plan_matvec_impl(
+        &mut self,
+        tensor: &TensorMeta,
+        source_len: u64,
+        slot_capacity: u64,
+    ) -> Result<PlannedOp, PlanError> {
         let row_bytes = tensor.row_bytes()?;
         let total = tensor.total_bytes()?;
-        if tensor.dtype.element_bytes() > self.slot_capacity {
+        if tensor.dtype.element_bytes() > slot_capacity {
             return Err(PlanError::ElementExceedsSlot {
                 tensor: tensor.name.clone(),
                 element_bytes: tensor.dtype.element_bytes(),
-                slot_capacity: self.slot_capacity,
+                slot_capacity,
             });
         }
         let end = tensor
@@ -287,8 +324,8 @@ impl Planner {
         }
 
         let mut tiles = Vec::new();
-        if row_bytes <= self.slot_capacity {
-            let rows_per_tile = (self.slot_capacity / row_bytes).max(1);
+        if row_bytes <= slot_capacity {
+            let rows_per_tile = (slot_capacity / row_bytes).max(1);
             let mut row = 0;
             while row < tensor.rows {
                 let rows = rows_per_tile.min(tensor.rows - row);
@@ -313,10 +350,10 @@ impl Planner {
             return Err(PlanError::ElementExceedsSlot {
                 tensor: tensor.name.clone(),
                 element_bytes: row_bytes,
-                slot_capacity: self.slot_capacity,
+                slot_capacity: slot_capacity,
             });
         } else {
-            let cols_per_tile = self.slot_capacity / tensor.dtype.element_bytes();
+            let cols_per_tile = slot_capacity / tensor.dtype.element_bytes();
             let mut row = 0;
             while row < tensor.rows {
                 let mut col = 0;
@@ -378,6 +415,23 @@ mod tests {
         let mut a = Planner::new(8192);
         let mut b = Planner::new(8192);
         assert_eq!(a.plan_matvec(&t, 1 << 20).unwrap(), b.plan_matvec(&t, 1 << 20).unwrap());
+    }
+
+    #[test]
+    fn small_tensors_split_across_threads_but_not_below_one_row() {
+        // 32768 rows of 64 bytes = 2 MiB: one slot-sized tile for
+        // threads = 1, four ~512 KiB tiles for threads = 4.
+        let t = tensor("slab", 32768, 64, DType::U8, 0);
+        let mut p = Planner::new(4 << 20);
+        let one = p.plan_matvec_for_threads(&t, 1 << 22, 1).unwrap();
+        assert_eq!(one.tiles.len(), 1);
+        let four = p.plan_matvec_for_threads(&t, 1 << 22, 4).unwrap();
+        assert_eq!(four.tiles.len(), 4);
+        assert!(four.is_well_formed(4 << 20));
+        // A tensor tinier than the split floor stays a single tile.
+        let tiny = tensor("router", 8, 64, DType::U8, 0);
+        let op = p.plan_matvec_for_threads(&tiny, 1 << 20, 8).unwrap();
+        assert_eq!(op.tiles.len(), 1);
     }
 
     #[test]

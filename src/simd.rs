@@ -434,3 +434,61 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod bench {
+    use super::*;
+
+    #[test]
+    fn dot_throughput_baseline() {
+        if !available() {
+            return;
+        }
+        let rows = 512;
+        let row_q4 = vec![0x3cu8; 144 * 64 * rows];
+        let row_q6 = vec![0x3cu8; 210 * 64 * rows];
+        let x: Vec<f32> = (0..256 * 64 * rows).map(|i| ((i % 7) as f32 - 3.0) * 0.01).collect();
+        let pre = PreSums::new(&x);
+        let iters = 200;
+        let t = std::time::Instant::now();
+        let mut sink = 0f32;
+        for _ in 0..iters {
+            for r in 0..rows {
+                unsafe {
+                    sink += dot_q4_k_avx2(
+                        &row_q4[r * 144 * 64..(r + 1) * 144 * 64],
+                        &x[r * 256 * 64..(r + 1) * 256 * 64],
+                        &pre,
+                    );
+                }
+            }
+        }
+        let dt = t.elapsed().as_secs_f64();
+        let elems = iters * rows * 256 * 64;
+        println!(
+            "q4_k: {:.2} G elem/s, {:.2} GB/s of packed weights, sink {}",
+            elems as f64 / dt / 1e9,
+            (iters * rows * 144 * 64) as f64 / dt / 1e9,
+            sink
+        );
+        let t = std::time::Instant::now();
+        let mut sink = 0f32;
+        for _ in 0..iters {
+            for r in 0..rows {
+                unsafe {
+                    sink += dot_q6_k_avx2(
+                        &row_q6[r * 210 * 64..(r + 1) * 210 * 64],
+                        &x[r * 256 * 64..(r + 1) * 256 * 64],
+                    );
+                }
+            }
+        }
+        let dt = t.elapsed().as_secs_f64();
+        println!(
+            "q6_k: {:.2} G elem/s, {:.2} GB/s of packed weights, sink {}",
+            elems as f64 / dt / 1e9,
+            (iters * rows * 210 * 64) as f64 / dt / 1e9,
+            sink
+        );
+    }
+}

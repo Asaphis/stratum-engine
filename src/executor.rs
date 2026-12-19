@@ -316,7 +316,7 @@ pub fn run_matvec_batch_stats_parallel(
     inputs: &[&[f32]],
     threads: usize,
 ) -> Result<(Vec<Vec<f32>>, MatVecStats), SliceError> {
-    let op = planner.plan_matvec(tensor, source.len()?)?;
+    let op = planner.plan_matvec_for_threads(tensor, source.len()?, threads)?;
     let out_elements = op.output_elements as usize;
     let workers = threads.max(1).min(op.tiles.len().max(1));
     let chunk_len = op.tiles.len().div_ceil(workers);
