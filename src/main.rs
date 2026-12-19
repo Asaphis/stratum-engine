@@ -62,7 +62,8 @@ COMMANDS:
 OPTIONS:
     --bytes <n>   Bytes to read in the sequential pass (default 2147483648)
     --block <n>   Read size in bytes, rounded to 4096 (default 8388608)
-    --ram <n>     Bytes of weights to pin in RAM (default 0, stream all)
+    --ram <n>     Bytes of weights to pin in RAM (default: 75% of system
+                  memory; the rest streams from storage)
     --budget <n>  RAM budget in GiB for `tiers` (default 12)
     --prompt <s>  Text to send to `generate`/`infer` (default: Hello)
     --tokens <n>  Reply token budget for `infer`/`perf`/`chat`/`serve`
@@ -114,8 +115,28 @@ fn has_flag(args: &[String], name: &str) -> bool {
     args.iter().any(|a| a == name)
 }
 
+/// Total system memory in bytes, from /proc/meminfo; 0 when unknown.
+fn system_ram_bytes() -> u64 {
+    let Ok(info) = std::fs::read_to_string("/proc/meminfo") else {
+        return 0;
+    };
+    for line in info.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            let kb: u64 = rest
+                .trim()
+                .trim_end_matches(" kB")
+                .replace(' ', "")
+                .parse()
+                .unwrap_or(0);
+            return kb * 1024;
+        }
+    }
+    0
+}
+
 /// Open the storage-to-compute runtime with the flags the CLI commands share.
-/// The architecture comes from the model file itself.
+/// The architecture comes from the model file itself. The default RAM
+/// budget is 75% of system memory, overridable with `--ram <bytes>`.
 fn open_runtime(
     path: &PathBuf,
     ctx: usize,
@@ -124,7 +145,8 @@ fn open_runtime(
     let threads = flag(args, "--threads", 0) as usize;
     let cached = has_flag(args, "--cached");
     let ctx = if ctx == 0 { usize::MAX } else { ctx };
-    architectures::AnyRuntime::open_with(path, ctx, threads, cached)
+    let ram = flag(args, "--ram", system_ram_bytes() * 3 / 4);
+    architectures::AnyRuntime::open_with(path, ctx, threads, cached, ram)
 }
 
 fn cmd_bench(args: &[String]) -> ExitCode {
@@ -317,6 +339,7 @@ fn cmd_perf(args: &[String]) -> ExitCode {
         rt.pool_counters().slot_capacity / (1024 * 1024),
         if rt.cached() { "page cache" } else { "O_DIRECT" }
     );
+    println!("  pinned    {}", rt.pin_summary());
 
     println!("\nmemory budget by category:");
     for line in rt.memory_report().to_string().lines() {

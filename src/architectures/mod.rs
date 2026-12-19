@@ -20,12 +20,15 @@ pub enum AnyRuntime {
 
 impl AnyRuntime {
     /// Open a GGUF model with the shared runtime knobs, dispatching on the
-    /// architecture it declares.
+    /// architecture it declares. `ram_budget` bytes of weights are pinned
+    /// through the page cache when the architecture can use it (MoE models
+    /// split the budget between always-active weights and expert slabs).
     pub fn open_with(
         path: &Path,
         max_context: usize,
         threads: usize,
         cached: bool,
+        ram_budget: u64,
     ) -> Result<Self, String> {
         let gguf = Gguf::open(path).map_err(|e| format!("reading {path:?}: {e}"))?;
         let arch = gguf
@@ -37,12 +40,34 @@ impl AnyRuntime {
             "llama" => llama::LlamaRuntime::open_with(path, max_context, threads, cached)
                 .map(Self::Llama)
                 .map_err(|e| e.to_string()),
-            "qwen3moe" => qwen3_moe::Qwen3MoeRuntime::open_with(path, max_context, threads, cached)
+            "qwen3moe" => {
+                qwen3_moe::Qwen3MoeRuntime::open_with(
+                    path,
+                    max_context,
+                    threads,
+                    cached,
+                    ram_budget,
+                )
                 .map(Self::Qwen3Moe)
-                .map_err(|e| e.to_string()),
+                .map_err(|e| e.to_string())
+            }
             other => Err(format!(
                 "architecture {other} has no runtime yet (supported: llama, qwen3moe)"
             )),
+        }
+    }
+
+    /// What the RAM budget covers, for the perf banner.
+    pub fn pin_summary(&self) -> String {
+        match self {
+            Self::Llama(rt) => {
+                if rt.cached {
+                    "all weights pinned in page cache".into()
+                } else {
+                    "always-active weights pinned, rest streams".into()
+                }
+            }
+            Self::Qwen3Moe(rt) => rt.pin_summary(),
         }
     }
 

@@ -280,7 +280,7 @@ mod tests {
     #[test]
     fn requests_complete_with_measured_costs() {
         let m = model_file("sched1");
-        let rt = AnyRuntime::open_with(&m.0, usize::MAX, 0, false).unwrap();
+        let rt = AnyRuntime::open_with(&m.0, usize::MAX, 0, false, u64::MAX).unwrap();
         let sched = Scheduler::start(rt, 8).unwrap();
         let rx = sched.submit(req("hello", 4)).unwrap();
         let reply = rx.recv().unwrap().unwrap();
@@ -298,7 +298,7 @@ mod tests {
     #[test]
     fn bounded_queue_rejects_when_full() {
         let m = model_file("sched2");
-        let rt = AnyRuntime::open_with(&m.0, usize::MAX, 0, false).unwrap();
+        let rt = AnyRuntime::open_with(&m.0, usize::MAX, 0, false, u64::MAX).unwrap();
         let sched = Scheduler::start(rt, 1).unwrap();
         let first = sched.submit(req("a longer prompt", 200)).unwrap();
         assert!(matches!(sched.submit(req("b", 1)), Err(SubmitError::Full)));
@@ -309,7 +309,7 @@ mod tests {
     #[test]
     fn cancellation_stops_between_tokens() {
         let m = model_file("sched3");
-        let rt = AnyRuntime::open_with(&m.0, usize::MAX, 0, false).unwrap();
+        let rt = AnyRuntime::open_with(&m.0, usize::MAX, 0, false, u64::MAX).unwrap();
         let sched = Scheduler::start(rt, 8).unwrap();
         let mut r = req("once", 500);
         r.cancel.store(true, Ordering::Relaxed);
@@ -323,7 +323,7 @@ mod tests {
     #[test]
     fn concurrent_requests_keep_their_own_outputs() {
         let m = model_file("sched4");
-        let rt = AnyRuntime::open_with(&m.0, usize::MAX, 0, false).unwrap();
+        let rt = AnyRuntime::open_with(&m.0, usize::MAX, 0, false, u64::MAX).unwrap();
         let sched: Shared = Arc::new(Scheduler::start(rt, 16).unwrap());
         let mut handles = Vec::new();
         for i in 0..6 {
@@ -352,7 +352,7 @@ mod tests {
     fn concurrency_measurements_at_three_levels() {
         let m = model_file("sched5");
         for &level in &[1usize, 2, 4] {
-            let rt = AnyRuntime::open_with(&m.0, usize::MAX, 0, false).unwrap();
+            let rt = AnyRuntime::open_with(&m.0, usize::MAX, 0, false, u64::MAX).unwrap();
             let sched = Arc::new(Scheduler::start(rt, 16).unwrap());
             let start = Instant::now();
             let mut handles = Vec::new();

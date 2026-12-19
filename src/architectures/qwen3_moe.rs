@@ -192,12 +192,25 @@ fn silu(x: f32) -> f32 {
 
 /// A Qwen3-MoE model ready to run through the planned, pooled path.
 ///
-/// Two sources cover one file: the always-active weights go through the page
-/// cache so the OS keeps them resident, and the expert slabs go direct, so
-/// streaming an expert never evicts a weight every token needs.
+/// Two sources cover one file: whatever fits the RAM budget goes through
+/// the page cache so the OS keeps it resident, and the rest — expert slabs
+/// beyond the budget — goes direct, so streaming an unpinned expert never
+/// evicts a weight every token needs. The budget is filled first with the
+/// always-active weights (read every token), then with expert slabs in
+/// file order, which is where the per-token reads actually shrink: an
+/// expert that is pinned costs RAM, one that is not costs storage.
 pub struct Qwen3MoeRuntime {
     pinned: GgufModelSource,
     streamed: GgufModelSource,
+    /// Per layer, per kind (0 gate, 1 up, 2 down): whether each expert's
+    /// slab is served from the page cache.
+    expert_pinned: Vec<[Vec<bool>; 3]>,
+    /// Bytes of weights the budget covered.
+    pinned_bytes: u64,
+    /// Expert slabs covered by the budget.
+    pinned_slabs: usize,
+    /// All expert slabs there are.
+    total_slabs: usize,
     pub tokenizer: Tokenizer,
     pub cfg: Qwen3MoeConfig,
     pool: BufferPool,
@@ -226,12 +239,16 @@ impl Qwen3MoeRuntime {
 
     /// Open with every runtime knob explicit. `threads` of 0 selects
     /// [`Self::default_threads`]; `cached` reads even the expert slabs
-    /// through the page cache, for when the whole model fits in RAM.
+    /// through the page cache, for when the whole model fits in RAM;
+    /// `ram_budget` bytes of weights are pinned via the page cache (the
+    /// always-active weights first, then expert slabs in file order) and
+    /// the rest streams direct.
     pub fn open_with(
         path: &Path,
         max_context: usize,
         threads: usize,
         cached: bool,
+        ram_budget: u64,
     ) -> Result<Self, InferenceError> {
         let threads = if threads == 0 {
             Self::default_threads()
@@ -250,6 +267,83 @@ impl Qwen3MoeRuntime {
             GgufModelSource::open(path)?
         };
 
+        // Fill the RAM budget: always-active weights first, then expert
+        // slabs in file order. `cached` already pins everything, so the
+        // map marks every slab pinned and the budget accounts the file.
+        let mut expert_pinned: Vec<[Vec<bool>; 3]> = Vec::new();
+        let mut pinned_bytes = 0u64;
+        let mut pinned_slabs = 0usize;
+        let mut total_slabs = 0usize;
+        let slab_kinds = ["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"];
+        let mut always_active = 0u64;
+        let mut slab_list: Vec<(usize, usize, usize, u64)> = Vec::new();
+        for layer in 0..cfg.layers {
+            let mut kinds: [Vec<bool>; 3] = Default::default();
+            for (kind, suffix) in slab_kinds.iter().enumerate() {
+                let name = format!("blk.{layer}.{suffix}");
+                if let Some(t) = pinned.tensor_info(&name) {
+                    let (cols, rows, n_experts) = (t.dims[0], t.dims[1], t.dims[2]);
+                    let dtype = dtype_of(t.dtype, &name)?;
+                    let (bs, bb) = dtype.block();
+                    let slab = if cols % bs == 0 {
+                        rows * (cols / bs * bb)
+                    } else {
+                        0
+                    };
+                    kinds[kind] = vec![false; n_experts as usize];
+                    total_slabs += n_experts as usize;
+                    for e in 0..n_experts as usize {
+                        slab_list.push((layer, kind, e, slab));
+                    }
+                }
+            }
+            for name in [
+                format!("blk.{layer}.attn_q.weight"),
+                format!("blk.{layer}.attn_k.weight"),
+                format!("blk.{layer}.attn_v.weight"),
+                format!("blk.{layer}.attn_output.weight"),
+                format!("blk.{layer}.attn_norm.weight"),
+                format!("blk.{layer}.attn_q_norm.weight"),
+                format!("blk.{layer}.attn_k_norm.weight"),
+                format!("blk.{layer}.ffn_norm.weight"),
+                format!("blk.{layer}.ffn_gate_inp.weight"),
+            ] {
+                if let Some(t) = pinned.tensor_info(&name) {
+                    always_active += t.n_bytes;
+                }
+            }
+            expert_pinned.push(kinds);
+        }
+        for name in ["token_embd.weight", "output.weight", "output_norm.weight"] {
+            if let Some(t) = pinned.tensor_info(name) {
+                always_active += t.n_bytes;
+            }
+        }
+        if cached {
+            for kinds in expert_pinned.iter_mut() {
+                for kind in kinds.iter_mut() {
+                    for e in kind.iter_mut() {
+                        *e = true;
+                    }
+                }
+            }
+            pinned_slabs = total_slabs;
+            pinned_bytes = always_active
+                + slab_list.iter().map(|(_, _, _, s)| *s).sum::<u64>();
+        } else {
+            let mut budget = ram_budget.saturating_sub(always_active);
+            pinned_bytes = always_active;
+            for (layer, kind, e, slab) in slab_list {
+                if slab == 0 || slab > budget {
+                    continue;
+                }
+                budget -= slab;
+                pinned_bytes += slab;
+                pinned_slabs += 1;
+                expert_pinned[layer][kind][e] = true;
+            }
+        }
+
         let kv_context = cfg.context.min(max_context);
         if kv_context == 0 {
             return Err(InferenceError::Unsupported(
@@ -267,6 +361,10 @@ impl Qwen3MoeRuntime {
         Ok(Self {
             pinned,
             streamed,
+            expert_pinned,
+            pinned_bytes,
+            pinned_slabs,
+            total_slabs,
             tokenizer,
             cfg,
             pool: BufferPool::new(threads.max(2) * 2, tile_bytes)
@@ -279,6 +377,20 @@ impl Qwen3MoeRuntime {
             threads,
             cached,
         })
+    }
+
+    /// One line for the perf banner: what the RAM budget covers.
+    pub fn pin_summary(&self) -> String {
+        if self.cached {
+            "all weights pinned in page cache".into()
+        } else {
+            format!(
+                "{:.2} GiB pinned ({} of {} expert slabs), rest streams",
+                self.pinned_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                self.pinned_slabs,
+                self.total_slabs
+            )
+        }
     }
 
     /// How many tokens a prompt encodes to.
@@ -394,20 +506,28 @@ impl Qwen3MoeRuntime {
         )
     }
 
-    /// One expert slab's matvec: planned over the slab's rows, read direct
-    /// from storage.
+    /// One expert slab's matvec: planned over the slab's rows, served from
+    /// the page cache when the RAM budget pinned this slab, direct from
+    /// storage otherwise.
     fn expert_matvec(
         &mut self,
+        layer: usize,
+        kind: usize,
         name: &str,
         expert: usize,
         x: &[f32],
     ) -> Result<Vec<f32>, InferenceError> {
         let meta = self.expert_meta(name, expert)?;
+        let source = if self.expert_pinned[layer][kind][expert] {
+            &self.pinned
+        } else {
+            &self.streamed
+        };
         Self::matvec_on(
             &mut self.planner,
             &self.pool,
             &mut self.counters,
-            &self.streamed,
+            source,
             &meta,
             x,
             self.threads,
@@ -576,18 +696,27 @@ impl Qwen3MoeRuntime {
             let mut moe = vec![0f32; cfg.n_embd];
             for (expert, weight) in experts {
                 let gate = self.expert_matvec(
+                    layer,
+                    0,
                     &format!("blk.{layer}.ffn_gate_exps.weight"),
                     expert,
                     &h2,
                 )?;
-                let up =
-                    self.expert_matvec(&format!("blk.{layer}.ffn_up_exps.weight"), expert, &h2)?;
+                let up = self.expert_matvec(
+                    layer,
+                    1,
+                    &format!("blk.{layer}.ffn_up_exps.weight"),
+                    expert,
+                    &h2,
+                )?;
                 let act: Vec<f32> = gate
                     .iter()
                     .zip(up.iter())
                     .map(|(g, u)| silu(*g) * u)
                     .collect();
                 let down = self.expert_matvec(
+                    layer,
+                    2,
                     &format!("blk.{layer}.ffn_down_exps.weight"),
                     expert,
                     &act,
@@ -1095,7 +1224,7 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join(format!("stratum-qwen3moe-{}-{}.gguf", std::process::id(), tag));
         let w = write_qwen3moe_gguf(&p);
-        let rt = Qwen3MoeRuntime::open_with(&p, usize::MAX, 0, false).unwrap();
+        let rt = Qwen3MoeRuntime::open_with(&p, usize::MAX, 0, false, u64::MAX).unwrap();
         (p, rt, w)
     }
 
@@ -1198,6 +1327,55 @@ pub(crate) mod tests {
         assert!(c.bytes_read > 0);
         assert_eq!(c.decode_tokens, out.len() as u64);
         std::fs::remove_file(p).ok();
+    }
+
+    #[test]
+    fn ram_budget_pins_experts_in_file_order() {
+        let dir = std::env::var_os("STRATUM_TEST_DIR")
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                std::env::current_exe()
+                    .ok()
+                    .and_then(|p| p.parent().map(std::path::PathBuf::from))
+            })
+            .unwrap_or_else(std::env::temp_dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join(format!(
+            "stratum-qwen3moe-{}-pin.gguf",
+            std::process::id()
+        ));
+        let w = write_qwen3moe_gguf(&p);
+        // Tiny model: each expert slab is 1536 bytes (24 rows x 64). The
+        // always-active weights are every non-expert tensor; the budget
+        // covers them first, then whole slabs in layer/kind/expert order.
+        let always: u64 = w
+            .iter()
+            .filter(|(n, _)| !n.contains("exps"))
+            .map(|(_, d)| d.len() as u64 * 4)
+            .sum();
+        let rt =
+            Qwen3MoeRuntime::open_with(&p, usize::MAX, 0, false, always + 6144).unwrap();
+        assert_eq!(rt.pinned_slabs, 4);
+        assert_eq!(rt.total_slabs, LAYERS * 3 * EXPERTS);
+        assert!(rt.expert_pinned[0][0][0], "layer 0 gate e0 pinned");
+        assert!(rt.expert_pinned[0][0][2], "layer 0 gate e2 pinned");
+        assert!(rt.expert_pinned[0][1][0], "4th slab: layer 0 up e0 pinned");
+        assert!(!rt.expert_pinned[0][1][1], "5th slab beyond budget");
+        assert!(!rt.expert_pinned[1][0][0], "budget ran out before layer 1");
+        // Everything fits: every slab pinned.
+        let full = Qwen3MoeRuntime::open_with(&p, usize::MAX, 0, false, u64::MAX).unwrap();
+        assert_eq!(full.pinned_slabs, full.total_slabs);
+        assert!(full.expert_pinned[LAYERS - 1][2][EXPERTS - 1]);
+        // Forward still matches the reference with a partial pin: the pin
+        // changes where bytes come from, never the math.
+        let mut part =
+            Qwen3MoeRuntime::open_with(&p, usize::MAX, 0, false, always + 6144).unwrap();
+        let last = part.forward(5, 0).unwrap();
+        let expected = reference_logits(&w, &[5]);
+        for (a, b) in last.iter().zip(expected.iter()) {
+            assert!(((*a as f64) - b).abs() < 5e-3);
+        }
+        std::fs::remove_file(&p).ok();
     }
 
     #[test]
