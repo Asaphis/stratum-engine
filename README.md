@@ -101,7 +101,7 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
 - [x] CLI chat and OpenAI-compatible API
 - [ ] Read/compute overlap and prefetch-depth tuning from the baseline counters
 - [ ] Cross-request batching aligned by layer
-- [ ] Quantized tensor types beyond F32/F16/BF16
+- [x] Quantized tensor types: Q8_0, Q4_K, Q6_K (verified bit-exact against the llama.cpp reference on real models)
 - [ ] MoE routing → expert prefetch lists (where the architecture pays off most)
 - [ ] More model families (the old Gemma prototype is the first candidate to port)
 - [ ] `stratum pull` — fetch a model into a directory

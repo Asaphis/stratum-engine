@@ -58,7 +58,7 @@ impl From<ComputeError> for SliceError {
 }
 
 /// Why a compute step itself failed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ComputeError {
     /// The endpoint was handed activations that do not match the plan.
     InputLengthMismatch { expected: usize, got: usize },
@@ -66,6 +66,8 @@ pub enum ComputeError {
     OutputLengthMismatch { expected: usize, got: usize },
     /// The tile bytes are not a whole number of weight elements.
     PartialElement,
+    /// The plan's block geometry cannot describe this tile.
+    BlockGeometry(String),
 }
 
 impl fmt::Display for ComputeError {
@@ -80,6 +82,7 @@ impl fmt::Display for ComputeError {
             Self::PartialElement => {
                 write!(f, "tile byte count is not a whole number of weight elements")
             }
+            Self::BlockGeometry(why) => write!(f, "block geometry: {why}"),
         }
     }
 }
@@ -119,6 +122,10 @@ pub struct MatVecEndpoint;
 const DECODE_CHUNK: usize = 1024;
 
 /// Decode `n` weight elements from `src` into `dst`.
+///
+/// `n` and the byte slice must respect the dtype's block unit: flat dtypes
+/// take any length, block dtypes take whole blocks (which the fused chunk
+/// loop guarantees, since its chunks are multiples of every block size).
 fn decode_into(src: &[u8], dtype: crate::planner::DType, dst: &mut [f32]) {
     match dtype {
         crate::planner::DType::F32 => {
@@ -128,6 +135,9 @@ fn decode_into(src: &[u8], dtype: crate::planner::DType, dst: &mut [f32]) {
         }
         crate::planner::DType::Bf16 => math::bf16_to_f32(src, dst),
         crate::planner::DType::F16 => math::f16_to_f32(src, dst),
+        crate::planner::DType::Q8_0 => math::dequant_q8_0(src, dst),
+        crate::planner::DType::Q4K => math::dequant_q4_k(src, dst),
+        crate::planner::DType::Q6K => math::dequant_q6_k(src, dst),
         crate::planner::DType::U8 => {
             for (v, b) in dst.iter_mut().zip(src.iter()) {
                 *v = *b as f32;
@@ -158,29 +168,40 @@ impl ExecutionEndpoint for MatVecEndpoint {
                 got: acc.len(),
             });
         }
-        let element = op.dtype.element_bytes() as usize;
-        if tile_bytes.len() % element != 0 {
+        let (bs, bb) = op.dtype.block();
+        let row_bytes = op.dtype.row_bytes(op.input_elements).map_err(ComputeError::BlockGeometry)? as usize;
+        if bs == 1 {
+            if tile_bytes.len() % bb as usize != 0 {
+                return Err(ComputeError::PartialElement);
+            }
+        } else if tile_bytes.len() % row_bytes != 0 {
+            // Quantized tiles are always whole rows: a split would cut
+            // through a block's shared scale bytes.
             return Err(ComputeError::PartialElement);
         }
-        let elements = tile_bytes.len() / element;
+        let elements = tile_bytes.len() / bb as usize * bs as usize;
         debug_assert_eq!(
             elements,
             (tile.rows * tile.cols) as usize,
             "planner and tile bytes disagree"
         );
 
-        let cols = tile.cols as usize;
-        let eb = element;
+        let chunk_bytes = DECODE_CHUNK / bs as usize * bb as usize;
         let x = &input[tile.col_begin as usize..(tile.col_begin + tile.cols) as usize];
         let mut values = [0f32; DECODE_CHUNK];
         for r in 0..tile.rows as usize {
             let row = tile.row_begin as usize + r;
-            let row_base = r * cols;
+            let row_base = r * row_bytes;
             let mut sum = 0f32;
             for (c, xc) in x.chunks(DECODE_CHUNK).enumerate() {
                 let n = xc.len();
-                let base = (row_base + c * DECODE_CHUNK) * eb;
-                decode_into(&tile_bytes[base..base + n * eb], op.dtype, &mut values[..n]);
+                if n % bs as usize != 0 {
+                    return Err(ComputeError::BlockGeometry(format!(
+                        "column chunk of {n} elements is not a whole {op:?} block"
+                    )));
+                }
+                let base = row_base + c * chunk_bytes;
+                decode_into(&tile_bytes[base..base + n / bs as usize * bb as usize], op.dtype, &mut values[..n]);
                 for (w, xi) in values[..n].iter().zip(xc.iter()) {
                     sum += w * xi;
                 }
@@ -670,6 +691,124 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, SliceError::Storage(_)));
+        assert_eq!(pool.counters().live_leases, 0);
+    }
+
+    /// Quantize rows into Q8_0 blocks: per 32 elements, d = max|v|/127 as
+    /// f16, then round(v/d) as i8.
+    fn quantize_q8_0_rows(values: &[f32], cols: usize) -> Vec<u8> {
+        let f16_bits = |v: f32| -> u16 {
+            let bits = v.to_bits();
+            let sign = ((bits >> 16) & 0x8000) as u16;
+            let exp = ((bits >> 23) & 0xFF) as i32 - 127 + 15;
+            if exp >= 0x1F || exp <= 0 {
+                return sign | if exp >= 0x1F { 0x7C00 } else { 0 };
+            }
+            sign | ((exp as u16) << 10) | (((bits & 0x007F_FFFF) >> 13) as u16)
+        };
+        let mut bytes = Vec::new();
+        for row in values.chunks(cols) {
+            for blk in row.chunks(32) {
+                let d = blk.iter().fold(0f32, |m, v| m.max(v.abs())) / 127.0;
+                bytes.extend_from_slice(&f16_bits(d).to_le_bytes());
+                for v in blk {
+                    bytes.push(((v / d).round().clamp(-127.0, 127.0)) as i8 as u8);
+                }
+            }
+        }
+        bytes
+    }
+
+    #[test]
+    fn q8_0_matvec_matches_reference() {
+        let rows = 4u64;
+        let cols = 2048u64;
+        let n = (rows * cols) as usize;
+        let values: Vec<f32> = (0..n).map(|i| ((i % 211) as f32 - 105.0) * 0.125).collect();
+        let bytes = quantize_q8_0_rows(&values, cols as usize);
+        let mut decoded = vec![0f32; n];
+        math::dequant_q8_0(&bytes, &mut decoded);
+        let meta = TensorMeta {
+            name: "weights".into(),
+            offset: 0,
+            rows,
+            cols,
+            dtype: DType::Q8_0,
+        };
+        let src = OwnedBytes(bytes);
+        let pool = BufferPool::new(2, 4096).unwrap();
+        let mut planner = Planner::new(4096);
+        let x = input_vector(cols);
+        let expected = reference_matvec(&decoded, rows, cols, &x);
+        let y = run_matvec(&src, &mut planner, &pool, &MatVecEndpoint, &meta, &x).unwrap();
+        for (a, b) in y.iter().zip(expected.iter()) {
+            assert!((a - b).abs() < 1e-2, "{a} vs {b}");
+        }
+        assert_eq!(pool.counters().live_leases, 0);
+    }
+
+    #[test]
+    fn q4_k_matvec_matches_reference() {
+        // Values are exactly scale * nibble (d = 1.0, min = 0), so the
+        // reference matvec is exact and any layout slip in the executor's
+        // row-chunk math shows up as a wrong sum.
+        let rows = 8u64;
+        let cols = 2048u64;
+        let mut values = vec![0f32; (rows * cols) as usize];
+        let mut bytes = Vec::new();
+        for r in 0..rows as usize {
+            // 2048 cols = 8 Q4_K blocks of 256 elements per row.
+            for b in 0..8usize {
+                let sc: [u8; 8] = [
+                    1 + (r + b) as u8 % 40,
+                    3 + (r + b) as u8 % 38,
+                    5 + (r + b) as u8 % 36,
+                    7 + (r + b) as u8 % 34,
+                    9 + (r + b) as u8 % 32,
+                    11 + (r + b) as u8 % 30,
+                    13 + (r + b) as u8 % 28,
+                    15 + (r + b) as u8 % 26,
+                ];
+                let mut scales = [0u8; 12];
+                for j in 0..4 {
+                    scales[j] = sc[j] & 63 | ((sc[j + 4] >> 4) << 6);
+                    scales[j + 4] = 0;
+                    scales[j + 8] = sc[j + 4] & 0xF;
+                }
+                // Block header: d = 1.0, dmin = 0.0, both f16.
+                bytes.extend_from_slice(&0x3C00u16.to_le_bytes());
+                bytes.extend_from_slice(&0x0000u16.to_le_bytes());
+                bytes.extend_from_slice(&scales);
+                let row = &mut values[r * cols as usize..(r + 1) * cols as usize];
+                let base = b * 256;
+                for step in 0..4usize {
+                    for l in 0..32usize {
+                        let lo = (1 + (l + step + r + b) % 14) as u8;
+                        let hi = (2 + (l * 3 + step) % 13) as u8;
+                        bytes.push((lo & 0xF) | ((hi & 0xF) << 4));
+                        row[base + 64 * step + l] = sc[2 * step] as f32 * lo as f32;
+                        row[base + 64 * step + 32 + l] = sc[2 * step + 1] as f32 * hi as f32;
+                    }
+                }
+            }
+        }
+        let meta = TensorMeta {
+            name: "weights".into(),
+            offset: 0,
+            rows,
+            cols,
+            dtype: DType::Q4K,
+        };
+        let src = OwnedBytes(bytes);
+        assert_eq!(src.len().unwrap() as u64, rows * 8 * 144);
+        let pool = BufferPool::new(2, 4096).unwrap();
+        let mut planner = Planner::new(4096);
+        let x = input_vector(cols);
+        let expected = reference_matvec(&values, rows, cols, &x);
+        let y = run_matvec(&src, &mut planner, &pool, &MatVecEndpoint, &meta, &x).unwrap();
+        for (a, b) in y.iter().zip(expected.iter()) {
+            assert!((a - b).abs() < 1e-2, "{a} vs {b}");
+        }
         assert_eq!(pool.counters().live_leases, 0);
     }
 }

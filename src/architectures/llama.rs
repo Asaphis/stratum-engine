@@ -143,6 +143,9 @@ fn decode_values(
         }
         TensorType::F16 => math::f16_to_f32(bytes, &mut out),
         TensorType::BF16 => math::bf16_to_f32(bytes, &mut out),
+        TensorType::Q8_0 => math::dequant_q8_0(bytes, &mut out),
+        TensorType::Q4K => math::dequant_q4_k(bytes, &mut out),
+        TensorType::Q6K => math::dequant_q6_k(bytes, &mut out),
         other => {
             return Err(InferenceError::Unsupported(format!(
                 "{name} is stored as {}, which the runtime cannot read yet",

@@ -16,21 +16,62 @@ use crate::storage::ByteRange;
 use std::fmt;
 
 /// The byte width of one weight element on storage.
+///
+/// Quantized dtypes are block-based: elements travel in fixed blocks that
+/// carry shared scales, so the atomic unit is the block, not the element.
+/// [`DType::block`] reports that unit; row math always goes through it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DType {
     U8,
     F32,
     F16,
     Bf16,
+    /// 8-bit blocks of 32: one f16 scale plus 32 i8 values.
+    Q8_0,
+    /// 4-bit K-quant blocks of 256: 144 bytes each (4.5 bits per weight).
+    Q4K,
+    /// 6-bit K-quant blocks of 256: 210 bytes each (6.5625 bits per weight).
+    Q6K,
 }
 
 impl DType {
+    /// Bytes per stored element for flat dtypes; for block dtypes the
+    /// fractional equivalent (block bytes divided by block size), which is
+    /// only meaningful through [`DType::block`].
     pub fn element_bytes(self) -> u64 {
         match self {
             Self::U8 => 1,
             Self::F16 | Self::Bf16 => 2,
             Self::F32 => 4,
+            Self::Q8_0 => 34,
+            Self::Q4K => 144,
+            Self::Q6K => 210,
         }
+    }
+
+    /// The block unit: `(elements per block, bytes per block)`.
+    /// Flat dtypes are blocks of one element.
+    pub fn block(self) -> (u64, u64) {
+        match self {
+            Self::U8 => (1, 1),
+            Self::F16 | Self::Bf16 => (1, 2),
+            Self::F32 => (1, 4),
+            Self::Q8_0 => (32, 34),
+            Self::Q4K => (256, 144),
+            Self::Q6K => (256, 210),
+        }
+    }
+
+    /// Stored bytes of one full row of `cols` elements. Block dtypes
+    /// require `cols` to be a whole number of blocks.
+    pub fn row_bytes(self, cols: u64) -> Result<u64, String> {
+        let (bs, bb) = self.block();
+        if cols % bs != 0 {
+            return Err(format!(
+                "{cols} columns is not a whole number of {bs}-element blocks"
+            ));
+        }
+        Ok(cols / bs * bb)
     }
 }
 
@@ -102,12 +143,12 @@ pub struct TensorMeta {
 impl TensorMeta {
     /// Bytes in one full row of the stored tensor.
     fn row_bytes(&self) -> Result<u64, PlanError> {
-        self.cols
-            .checked_mul(self.dtype.element_bytes())
-            .ok_or_else(|| PlanError::InconsistentMetadata {
+        self.dtype.row_bytes(self.cols).map_err(|why| {
+            PlanError::InconsistentMetadata {
                 tensor: self.name.clone(),
-                why: "columns x element bytes overflows u64".into(),
-            })
+                why,
+            }
+        })
     }
 
     /// Total stored bytes of the tensor.
@@ -262,6 +303,14 @@ impl Planner {
                 });
                 row += rows;
             }
+        } else if tensor.dtype.block().0 > 1 {
+            // Quantized rows cannot be split mid-block: a column tile would
+            // cut through scale bytes. A row must fit one slot whole.
+            return Err(PlanError::ElementExceedsSlot {
+                tensor: tensor.name.clone(),
+                element_bytes: row_bytes,
+                slot_capacity: self.slot_capacity,
+            });
         } else {
             let cols_per_tile = self.slot_capacity / tensor.dtype.element_bytes();
             let mut row = 0;
@@ -287,7 +336,8 @@ impl Planner {
             }
         }
 
-        let element = tensor.dtype.element_bytes();
+        let (bs, bb) = tensor.dtype.block();
+        let stored = |n: u64| n * bb / bs;
         let id = self.next_op_id;
         self.next_op_id += 1;
         Ok(PlannedOp {
@@ -297,8 +347,8 @@ impl Planner {
             input_elements: tensor.cols,
             output_elements: tensor.rows,
             dtype: tensor.dtype,
-            workspace_bytes: tensor.cols * element + tensor.rows * element,
-            output_bytes: tensor.rows * element,
+            workspace_bytes: stored(tensor.cols) + stored(tensor.rows),
+            output_bytes: stored(tensor.rows),
             tiles,
         })
     }
@@ -452,5 +502,69 @@ mod tests {
             .plan_matvec(&tensor("b", 1, 1, DType::U8, 0), 1 << 20)
             .unwrap();
         assert_eq!(b.id, a.id + 1);
+    }
+
+    #[test]
+    fn q8_0_rows_tile_whole_rows_only() {
+        // 2048 cols = 64 blocks of 34 bytes = 2176 bytes per row; a 4096-byte
+        // slot fits one row, never a column split.
+        let mut p = Planner::new(4096);
+        let op = p
+            .plan_matvec(&tensor("w", 4, 2048, DType::Q8_0, 0), 1 << 20)
+            .unwrap();
+        assert_eq!(op.tiles.len(), 4);
+        for t in &op.tiles {
+            assert_eq!(t.rows, 1);
+            assert_eq!(t.cols, 2048);
+            assert_eq!(t.col_begin, 0);
+            assert_eq!(t.range.len, 2176);
+        }
+        assert_eq!(op.workspace_bytes, (2048 + 4) * 34 / 32);
+    }
+
+    #[test]
+    fn q4_k_rows_pack_into_a_slot() {
+        // 2048 cols = 8 blocks of 144 bytes = 1152 bytes per row; three rows
+        // fit a 4096-byte slot.
+        let mut p = Planner::new(4096);
+        let op = p
+            .plan_matvec(&tensor("w", 8, 2048, DType::Q4K, 512), 1 << 20)
+            .unwrap();
+        assert_eq!(op.tiles.len(), 3);
+        assert_eq!(op.tiles[0].rows, 3);
+        assert_eq!(op.tiles[1].rows, 3);
+        assert_eq!(op.tiles[2].rows, 2);
+        for t in &op.tiles {
+            assert_eq!(t.cols, 2048);
+            assert_eq!(t.col_begin, 0);
+        }
+        assert_eq!(op.tiles[1].range.offset, 512 + 3 * 1152);
+    }
+
+    #[test]
+    fn quantized_row_past_slot_is_rejected_not_column_split() {
+        // 8192 cols = 32 blocks of 144 = 4608 bytes per row, past the slot.
+        let mut p = Planner::new(4096);
+        assert_eq!(
+            p.plan_matvec(&tensor("w", 2, 8192, DType::Q4K, 0), 1 << 20),
+            Err(PlanError::ElementExceedsSlot {
+                tensor: "w".into(),
+                element_bytes: 4608,
+                slot_capacity: 4096,
+            })
+        );
+    }
+
+    #[test]
+    fn block_dtype_rejects_cols_not_whole_blocks() {
+        let mut p = Planner::new(4096);
+        assert!(matches!(
+            p.plan_matvec(&tensor("w", 2, 100, DType::Q8_0, 0), 1 << 20),
+            Err(PlanError::InconsistentMetadata { .. })
+        ));
+        assert!(matches!(
+            p.plan_matvec(&tensor("w", 2, 2048, DType::Q6K, 0), 1 << 20),
+            Ok(_)
+        ));
     }
 }
