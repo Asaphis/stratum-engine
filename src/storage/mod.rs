@@ -13,6 +13,7 @@
 
 pub mod file;
 pub mod gguf;
+pub mod mmap;
 pub mod mock;
 
 use std::fmt;
@@ -160,6 +161,23 @@ pub trait WeightSource: Send + Sync {
     /// On success every byte of `out` was written from the source. On error
     /// the buffer content is unspecified and must not be used.
     fn read_exact_at(&self, offset: u64, out: &mut [u8]) -> Result<(), StorageError>;
+
+    /// True when [`Self::view`] can serve any in-range bytes without a copy.
+    fn supports_views(&self) -> bool {
+        false
+    }
+
+    /// A read-only view of the source bytes at `offset`, when the source can
+    /// serve one without copying (an mmap-backed source). The executor uses
+    /// views to compute straight from the kernel's page cache, skipping the
+    /// read into a pooled buffer entirely.
+    fn view(&self, _offset: u64, _len: u64) -> Option<&[u8]> {
+        None
+    }
+
+    /// Ask the kernel to start fetching a range into its cache in the
+    /// background. A no-op for sources without a cache.
+    fn advise_willneed(&self, _offset: u64, _len: u64) {}
 
     /// Fill the leading `range.len()` bytes of `out` from `range`.
     ///

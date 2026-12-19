@@ -334,6 +334,10 @@ pub fn run_matvec_batch_stats_parallel(
         return Ok((Vec::new(), stats));
     }
     let mut acc = vec![vec![0f32; out_elements]; inputs.len()];
+    // An mmap-backed source lets workers compute straight from mapped pages:
+    // no read into a pooled buffer, no lease, no storage wait. View-capable
+    // sources serve every tile this way; anything else keeps the read paths.
+    let zero_copy = source.supports_views();
 
     let parts: Vec<Result<(Vec<Vec<f32>>, MatVecStats), SliceError>> =
         std::thread::scope(|scope| {
@@ -350,6 +354,25 @@ pub fn run_matvec_batch_stats_parallel(
                         let mut locals: Vec<Vec<f32>> =
                             vec![vec![0f32; out_elements]; inputs.len()];
                         let mut stats = MatVecStats::default();
+
+                        if zero_copy {
+                            for tile in chunk {
+                                let len = tile.range.len as usize;
+                                let bytes = source
+                                    .view(tile.range.offset, len as u64)
+                                    .ok_or_else(|| {
+                                        SliceError::Storage(StorageError::Unavailable(
+                                            "mmap view past the end of the source".into(),
+                                        ))
+                                    })?;
+                                let t_compute = std::time::Instant::now();
+                                for (i, input) in inputs.iter().enumerate() {
+                                    endpoint.execute(op, tile, bytes, input, &mut locals[i])?;
+                                }
+                                stats.compute_us += t_compute.elapsed().as_micros() as u64;
+                            }
+                            return Ok((locals, stats));
+                        }
 
                         if chunk.len() <= 1 || !pipelined {
                             for tile in chunk {

@@ -48,7 +48,7 @@ impl std::error::Error for AdapterError {}
 /// only ever read through the [`WeightSource`] this exposes.
 pub struct GgufModelSource {
     gguf: Gguf,
-    source: FileWeightSource,
+    source: Box<dyn super::WeightSource>,
 }
 
 impl GgufModelSource {
@@ -56,7 +56,7 @@ impl GgufModelSource {
     pub fn open(path: &Path) -> std::io::Result<Self> {
         Ok(Self {
             gguf: Gguf::open(path)?,
-            source: FileWeightSource::open(path)?,
+            source: Box::new(FileWeightSource::open(path)?),
         })
     }
 
@@ -64,13 +64,29 @@ impl GgufModelSource {
     pub fn open_cached(path: &Path) -> std::io::Result<Self> {
         Ok(Self {
             gguf: Gguf::open(path)?,
-            source: FileWeightSource::open_cached(path)?,
+            source: Box::new(FileWeightSource::open_cached(path)?),
+        })
+    }
+
+    /// The same, with the weight payload memory-mapped: the compute endpoint
+    /// reads pinned weights straight from the page cache, with no copy into
+    /// pooled buffers.
+    pub fn open_mmap(path: &Path) -> std::io::Result<Self> {
+        Ok(Self {
+            gguf: Gguf::open(path)?,
+            source: Box::new(super::mmap::MmapWeightSource::open(path)?),
         })
     }
 
     /// The backing source every planned read goes through.
     pub fn source(&self) -> &dyn super::WeightSource {
-        &self.source
+        &*self.source
+    }
+
+    /// Ask the kernel to start fetching a range into its cache in the
+    /// background.
+    pub fn advise_willneed(&self, offset: u64, len: u64) {
+        self.source.advise_willneed(offset, len);
     }
 
     /// Bytes before the first tensor: header, metadata key/values, and the

@@ -262,7 +262,7 @@ impl Qwen3MoeRuntime {
         let tokenizer = Tokenizer::from_gguf(path)?;
         let metadata_bytes = gguf.data_offset;
         drop(gguf);
-        let pinned = GgufModelSource::open_cached(path)?;
+        let pinned = GgufModelSource::open_mmap(path)?;
         let streamed = if cached {
             GgufModelSource::open_cached(path)?
         } else {
@@ -343,6 +343,53 @@ impl Qwen3MoeRuntime {
                 pinned_bytes += slab;
                 pinned_slabs += 1;
                 expert_pinned[layer][kind][e] = true;
+            }
+        }
+
+        // Warm the page cache in the background for everything the RAM
+        // budget pinned, so the first tokens don't wait on demand paging.
+        // The kernel reads these ranges while the engine finishes opening.
+        for layer in 0..cfg.layers {
+            for (kind, suffix) in slab_kinds.iter().enumerate() {
+                let name = format!("blk.{layer}.{suffix}");
+                if let Some(t) = pinned.tensor_info(&name) {
+                    if t.dims.len() == 3 {
+                        let (cols, rows, _) = (t.dims[0], t.dims[1], t.dims[2]);
+                        if let Ok(dtype) = dtype_of(t.dtype, &name) {
+                            let (bs, bb) = dtype.block();
+                            if cols % bs == 0 {
+                                let row_bytes = cols / bs * bb;
+                                let slab = rows * row_bytes;
+                                for e in 0..expert_pinned[layer][kind].len() {
+                                    if expert_pinned[layer][kind][e] {
+                                        pinned
+                                            .advise_willneed(t.offset + e as u64 * slab, slab);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for name in [
+                format!("blk.{layer}.attn_q.weight"),
+                format!("blk.{layer}.attn_k.weight"),
+                format!("blk.{layer}.attn_v.weight"),
+                format!("blk.{layer}.attn_output.weight"),
+                format!("blk.{layer}.attn_norm.weight"),
+                format!("blk.{layer}.attn_q_norm.weight"),
+                format!("blk.{layer}.attn_k_norm.weight"),
+                format!("blk.{layer}.ffn_norm.weight"),
+                format!("blk.{layer}.ffn_gate_inp.weight"),
+            ] {
+                if let Some(t) = pinned.tensor_info(&name) {
+                    pinned.advise_willneed(t.offset, t.n_bytes);
+                }
+            }
+        }
+        for name in ["token_embd.weight", "output.weight", "output_norm.weight"] {
+            if let Some(t) = pinned.tensor_info(name) {
+                pinned.advise_willneed(t.offset, t.n_bytes);
             }
         }
 
