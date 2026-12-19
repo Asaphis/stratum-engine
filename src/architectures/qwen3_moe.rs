@@ -11,7 +11,8 @@
 use crate::accounting::{MemoryReport, PerfCounters};
 use crate::buffer_pool::BufferPool;
 use crate::executor::{
-    run_matvec_batch_stats_parallel, run_matvec_stats_parallel, MatVecEndpoint, SliceError,
+    run_matvec_batch_stats_parallel, run_matvec_groups_stats_parallel, run_matvec_stats_parallel,
+    MatVecEndpoint, MatVecGroup, SliceError,
 };
 use crate::gguf::{Gguf, TensorType};
 use crate::math;
@@ -538,6 +539,28 @@ impl Qwen3MoeRuntime {
         Ok(out)
     }
 
+    fn groups_matvec_on(
+        planner: &mut Planner,
+        pool: &BufferPool,
+        counters: &mut PerfCounters,
+        source: &GgufModelSource,
+        groups: &[MatVecGroup],
+        threads: usize,
+        pinned: bool,
+    ) -> Result<Vec<Vec<Vec<f32>>>, InferenceError> {
+        let (outs, stats) = run_matvec_groups_stats_parallel(
+            source.source(),
+            planner,
+            pool,
+            &MatVecEndpoint,
+            groups,
+            threads,
+        )
+        .map_err(InferenceError::from)?;
+        counters.add_matvec_from(&stats, pinned);
+        Ok(outs)
+    }
+
     fn matvec_on_batch(
         planner: &mut Planner,
         pool: &BufferPool,
@@ -634,34 +657,121 @@ impl Qwen3MoeRuntime {
         )
     }
 
-    /// Batched expert slab matvec: every prompt token routed to this expert
-    /// multiplies against the slab while it is in memory, so a slab shared
-    /// by several tokens is read from storage once for all of them.
-    fn expert_matvec_batch(
+    /// One expert-slab job list executed as grouped matvecs: jobs are
+    /// partitioned by whether the RAM budget pinned their slabs, and each
+    /// partition runs as a single grouped call whose tiles are shared by all
+    /// the workers. `inputs[j]` holds one vector per member of `jobs[j]`.
+    fn run_expert_jobs(
         &mut self,
         layer: usize,
-        kind: usize,
-        name: &str,
-        expert: usize,
-        inputs: &[&[f32]],
+        jobs: &[(usize, usize, Vec<usize>)],
+        inputs: &[Vec<&[f32]>],
+    ) -> Result<Vec<Vec<Vec<f32>>>, InferenceError> {
+        let mut classes: [(Vec<usize>, bool); 2] = [(Vec::new(), true), (Vec::new(), false)];
+        for (i, (kind, expert, _)) in jobs.iter().enumerate() {
+            let class = if self.expert_pinned[layer][*kind][*expert] { 0 } else { 1 };
+            classes[class].0.push(i);
+        }
+        let mut result: Vec<Option<Vec<Vec<f32>>>> = vec![None; jobs.len()];
+        for (members, pinned) in classes.iter() {
+            if members.is_empty() {
+                continue;
+            }
+            let mut groups = Vec::with_capacity(members.len());
+            for &i in members {
+                let (kind, expert, _) = &jobs[i];
+                let tensor = self.expert_meta(&slab_name(layer, *kind), *expert)?;
+                groups.push(MatVecGroup {
+                    tensor,
+                    inputs: inputs[i].clone(),
+                });
+            }
+            let source = if *pinned {
+                &self.pinned
+            } else {
+                &self.streamed
+            };
+            let outs = Self::groups_matvec_on(
+                &mut self.planner,
+                &self.pool,
+                &mut self.counters,
+                source,
+                &groups,
+                self.threads,
+                *pinned,
+            )?;
+            for (i, out) in members.iter().copied().zip(outs.into_iter()) {
+                result[i] = Some(out);
+            }
+        }
+        Ok(result
+            .into_iter()
+            .map(|o| o.expect("every job is assigned to exactly one class"))
+            .collect())
+    }
+
+    /// The whole MoE block for one layer, routed tokens grouped so every
+    /// expert slab is read once and multiplied against all the tokens that
+    /// selected it. `routed` maps expert -> [(token index, routing weight)];
+    /// returns the accumulated MoE output per token index.
+    fn expert_ffn_grouped(
+        &mut self,
+        layer: usize,
+        routed: &std::collections::BTreeMap<usize, Vec<(usize, f32)>>,
+        h2s: &[Vec<f32>],
     ) -> Result<Vec<Vec<f32>>, InferenceError> {
-        let meta = self.expert_meta(name, expert)?;
-        let pinned = self.expert_pinned[layer][kind][expert];
-        let source = if pinned {
-            &self.pinned
-        } else {
-            &self.streamed
-        };
-        Self::matvec_on_batch(
-            &mut self.planner,
-            &self.pool,
-            &mut self.counters,
-            source,
-            &meta,
-            inputs,
-            self.threads,
-            pinned,
-        )
+        let cfg = self.cfg;
+        let mut moe = vec![vec![0f32; cfg.n_embd]; h2s.len()];
+
+        // Gate and up share the normalized inputs; their slabs are separate
+        // tensors, so each expert contributes two jobs.
+        let mut jobs: Vec<(usize, usize, Vec<usize>)> = Vec::new();
+        for (expert, members) in routed {
+            let toks: Vec<usize> = members.iter().map(|(ti, _)| *ti).collect();
+            jobs.push((0, *expert, toks.clone()));
+            jobs.push((1, *expert, toks));
+        }
+        let job_inputs: Vec<Vec<&[f32]>> = jobs
+            .iter()
+            .map(|(_, _, toks)| toks.iter().map(|ti| h2s[*ti].as_slice()).collect())
+            .collect();
+        let outs = self.run_expert_jobs(layer, &jobs, &job_inputs)?;
+
+        // Activations, then the down projection over the same grouping.
+        let mut down_jobs: Vec<(usize, usize, Vec<usize>)> = Vec::new();
+        let mut acts: Vec<Vec<Vec<f32>>> = Vec::with_capacity(routed.len());
+        for (k, (expert, members)) in routed.iter().enumerate() {
+            let gate = &outs[2 * k];
+            let up = &outs[2 * k + 1];
+            acts.push(
+                gate.iter()
+                    .zip(up.iter())
+                    .map(|(g, u)| {
+                        g.iter()
+                            .zip(u.iter())
+                            .map(|(g, u)| silu(*g) * u)
+                            .collect()
+                    })
+                    .collect(),
+            );
+            down_jobs.push((2, *expert, members.iter().map(|(ti, _)| *ti).collect()));
+        }
+        let down_inputs: Vec<Vec<&[f32]>> = down_jobs
+            .iter()
+            .enumerate()
+            .map(|(k, (_, _, _))| acts[k].iter().map(|a| a.as_slice()).collect())
+            .collect();
+        let down_outs = self.run_expert_jobs(layer, &down_jobs, &down_inputs)?;
+
+        for (k, (expert, members)) in routed.iter().enumerate() {
+            let downs = &down_outs[k];
+            for (mi, (ti, weight)) in members.iter().enumerate() {
+                for (m, d) in moe[*ti].iter_mut().zip(downs[mi].iter()) {
+                    *m += weight * d;
+                }
+            }
+        }
+        Ok(moe)
     }
 
     /// Read one whole 1-D tensor (a norm) as f32 from the pinned source.
@@ -714,6 +824,16 @@ impl Qwen3MoeRuntime {
             p.1 /= sum;
         }
         picked
+    }
+}
+
+/// The expert slab tensor name for a layer and slab kind: 0 gate, 1 up,
+/// 2 down — the same order the RAM budget's pin map uses.
+fn slab_name(layer: usize, kind: usize) -> String {
+    match kind {
+        0 => format!("blk.{layer}.ffn_gate_exps.weight"),
+        1 => format!("blk.{layer}.ffn_up_exps.weight"),
+        _ => format!("blk.{layer}.ffn_down_exps.weight"),
     }
 }
 
@@ -849,39 +969,12 @@ impl Qwen3MoeRuntime {
 
             let router = self.matvec(&format!("blk.{layer}.ffn_gate_inp.weight"), &h2)?;
             let experts = self.route(&router);
-            let mut moe = vec![0f32; cfg.n_embd];
-            for (expert, weight) in experts {
-                let gate = self.expert_matvec(
-                    layer,
-                    0,
-                    &format!("blk.{layer}.ffn_gate_exps.weight"),
-                    expert,
-                    &h2,
-                )?;
-                let up = self.expert_matvec(
-                    layer,
-                    1,
-                    &format!("blk.{layer}.ffn_up_exps.weight"),
-                    expert,
-                    &h2,
-                )?;
-                let act: Vec<f32> = gate
-                    .iter()
-                    .zip(up.iter())
-                    .map(|(g, u)| silu(*g) * u)
-                    .collect();
-                let down = self.expert_matvec(
-                    layer,
-                    2,
-                    &format!("blk.{layer}.ffn_down_exps.weight"),
-                    expert,
-                    &act,
-                )?;
-                for (m, d) in moe.iter_mut().zip(down.iter()) {
-                    *m += weight * d;
-                }
-            }
-            for (xi, mi) in x.iter_mut().zip(moe.iter()) {
+            let routed: std::collections::BTreeMap<usize, Vec<(usize, f32)>> = experts
+                .into_iter()
+                .map(|(expert, weight)| (expert, vec![(0usize, weight)]))
+                .collect();
+            let moe = self.expert_ffn_grouped(layer, &routed, std::slice::from_ref(&h2))?;
+            for (xi, mi) in x.iter_mut().zip(moe[0].iter()) {
                 *xi += mi;
             }
         }
@@ -1052,54 +1145,14 @@ impl Qwen3MoeRuntime {
 
             // Group the tokens by chosen expert: each slab is read once and
             // multiplied against every token that selected it.
-            let mut groups: std::collections::BTreeMap<usize, Vec<(usize, f32)>> =
+            let mut routed: std::collections::BTreeMap<usize, Vec<(usize, f32)>> =
                 std::collections::BTreeMap::new();
             for (ti, route) in routes.iter().enumerate() {
                 for (expert, weight) in route {
-                    groups.entry(*expert).or_default().push((ti, *weight));
+                    routed.entry(*expert).or_default().push((ti, *weight));
                 }
             }
-            let mut moe: Vec<Vec<f32>> = vec![vec![0f32; n_embd]; tokens.len()];
-            for (expert, members) in groups {
-                let hxs: Vec<&[f32]> = members.iter().map(|(ti, _)| h2s[*ti].as_slice()).collect();
-                let gates = self.expert_matvec_batch(
-                    layer,
-                    0,
-                    &format!("blk.{layer}.ffn_gate_exps.weight"),
-                    expert,
-                    &hxs,
-                )?;
-                let ups = self.expert_matvec_batch(
-                    layer,
-                    1,
-                    &format!("blk.{layer}.ffn_up_exps.weight"),
-                    expert,
-                    &hxs,
-                )?;
-                let acts: Vec<Vec<f32>> = gates
-                    .into_iter()
-                    .zip(ups.into_iter())
-                    .map(|(g, u)| {
-                        g.iter()
-                            .zip(u.iter())
-                            .map(|(g, u)| silu(*g) * u)
-                            .collect()
-                    })
-                    .collect();
-                let a_refs: Vec<&[f32]> = acts.iter().map(|a| a.as_slice()).collect();
-                let downs = self.expert_matvec_batch(
-                    layer,
-                    2,
-                    &format!("blk.{layer}.ffn_down_exps.weight"),
-                    expert,
-                    &a_refs,
-                )?;
-                for (mi, (ti, weight)) in members.iter().enumerate() {
-                    for (m, d) in moe[*ti].iter_mut().zip(downs[mi].iter()) {
-                        *m += weight * d;
-                    }
-                }
-            }
+            let moe = self.expert_ffn_grouped(layer, &routed, &h2s)?;
             for (x, m) in xs.iter_mut().zip(moe.into_iter()) {
                 for (xi, mi) in x.iter_mut().zip(m.iter()) {
                     *xi += mi;
