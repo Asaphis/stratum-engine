@@ -114,18 +114,16 @@ fn has_flag(args: &[String], name: &str) -> bool {
 }
 
 /// Open the storage-to-compute runtime with the flags the CLI commands share.
+/// The architecture comes from the model file itself.
 fn open_runtime(
     path: &PathBuf,
     ctx: usize,
     args: &[String],
-) -> Result<architectures::llama::LlamaRuntime, architectures::llama::InferenceError> {
+) -> Result<architectures::AnyRuntime, String> {
     let threads = flag(args, "--threads", 0) as usize;
     let cached = has_flag(args, "--cached");
-    if ctx == 0 {
-        architectures::llama::LlamaRuntime::open_with(path, usize::MAX, threads, cached)
-    } else {
-        architectures::llama::LlamaRuntime::open_with(path, ctx, threads, cached)
-    }
+    let ctx = if ctx == 0 { usize::MAX } else { ctx };
+    architectures::AnyRuntime::open_with(path, ctx, threads, cached)
 }
 
 fn cmd_bench(args: &[String]) -> ExitCode {
@@ -311,17 +309,12 @@ fn cmd_perf(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let cfg = rt.cfg;
-    let io_mode = if rt.cached { "page cache" } else { "O_DIRECT" };
-    println!(
-        "  model     {} layers, {} embd, {} heads ({} kv), ctx {} (kv sized for {})",
-        cfg.layers, cfg.n_embd, cfg.n_heads, cfg.n_kv_heads, cfg.context, rt.kv_context()
-    );
+    println!("  model     {} (kv sized for {})", rt.model_summary(), rt.kv_context());
     println!(
         "  runtime   {} tile workers, {} MiB tiles, {}",
-        rt.threads,
+        rt.threads(),
         rt.pool_counters().slot_capacity / (1024 * 1024),
-        io_mode
+        if rt.cached() { "page cache" } else { "O_DIRECT" }
     );
 
     println!("\nmemory budget by category:");
@@ -339,19 +332,19 @@ fn cmd_perf(args: &[String]) -> ExitCode {
 
     let pool = rt.pool_counters();
     println!("\nmeasured on this run:");
-    for line in rt.counters.to_string().lines() {
+    for line in rt.counters().to_string().lines() {
         println!("  {line}");
     }
     println!("  pool high-water  {} of {} slots", pool.high_water, pool.slot_count);
     println!("  pool waits       {} us across {} contended acquires", pool.total_wait_us, pool.contended_acquires);
-    let tiles = rt.counters.tiles;
+    let tiles = rt.counters().tiles;
     if tiles > 0 {
-        let avg = rt.counters.bytes_read as f64 / tiles as f64;
+        let avg = rt.counters().bytes_read as f64 / tiles as f64;
         println!("  avg tile         {:.0} bytes over {} tiles", avg, tiles);
     }
     println!(
         "  read overlap     {} parallel workers, sum of worker times",
-        rt.threads
+        rt.threads()
     );
     println!("\noutput: {out:?}");
     ExitCode::SUCCESS
@@ -378,11 +371,7 @@ fn cmd_infer(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let cfg = rt.cfg;
-    println!(
-        "  model     {} layers, {} embd, {} heads ({} kv), ctx {}",
-        cfg.layers, cfg.n_embd, cfg.n_heads, cfg.n_kv_heads, cfg.context
-    );
+    println!("  model     {}", rt.model_summary());
     println!("  prompt    {prompt:?}");
     println!();
 
@@ -398,7 +387,7 @@ fn cmd_infer(args: &[String]) -> ExitCode {
     println!("{out}");
     println!();
     println!("  {max_tokens} tokens requested in {elapsed:.3}s");
-    for line in rt.counters.to_string().lines() {
+    for line in rt.counters().to_string().lines() {
         println!("  {line}");
     }
     ExitCode::SUCCESS

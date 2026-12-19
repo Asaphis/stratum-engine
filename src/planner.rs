@@ -30,6 +30,8 @@ pub enum DType {
     Q8_0,
     /// 4-bit K-quant blocks of 256: 144 bytes each (4.5 bits per weight).
     Q4K,
+    /// 5-bit K-quant blocks of 256: 176 bytes each (5.5 bits per weight).
+    Q5K,
     /// 6-bit K-quant blocks of 256: 210 bytes each (6.5625 bits per weight).
     Q6K,
 }
@@ -45,6 +47,7 @@ impl DType {
             Self::F32 => 4,
             Self::Q8_0 => 34,
             Self::Q4K => 144,
+            Self::Q5K => 176,
             Self::Q6K => 210,
         }
     }
@@ -58,6 +61,7 @@ impl DType {
             Self::F32 => (1, 4),
             Self::Q8_0 => (32, 34),
             Self::Q4K => (256, 144),
+            Self::Q5K => (256, 176),
             Self::Q6K => (256, 210),
         }
     }

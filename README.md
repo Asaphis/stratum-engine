@@ -101,7 +101,8 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
 - [x] CLI chat and OpenAI-compatible API
 - [ ] Read/compute overlap and prefetch-depth tuning from the baseline counters
 - [ ] Cross-request batching aligned by layer
-- [x] Quantized tensor types: Q8_0, Q4_K, Q6_K (verified bit-exact against the llama.cpp reference on real models)
+- [x] Quantized tensor types: Q8_0, Q4_K, Q5_K, Q6_K (verified bit-exact against the llama.cpp reference on real models)
+- [x] Qwen3-MoE graph: top-k router over streamed expert slabs, per-head QK-norm, untied head — Qwen3-30B-A3B Q4_K_M runs end-to-end (17.4 GB file, ~1.8 GiB of RAM)
 - [ ] MoE routing → expert prefetch lists (where the architecture pays off most)
 - [ ] More model families (the old Gemma prototype is the first candidate to port)
 - [ ] `stratum pull` — fetch a model into a directory
@@ -110,9 +111,12 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
 
 The engine ships **without weights**. Support is bounded by **architecture**,
 not size or brand: each model family has its own graph shape and must be
-implemented against the same storage contract. Llama-family GGUF (F32/F16/BF16)
-is the first complete path; the memory cost is bounded by context length, not
-model size, which is the point of the architecture.
+implemented against the same storage contract. Llama-family GGUF (F32/F16/BF16,
+plus the K-quants) and Qwen3-MoE (`qwen3moe`) are complete paths; the memory
+cost is bounded by context length, not model size, which is the point of the
+architecture. On a MoE model the always-active weights go through the page
+cache and the selected expert slabs stream from storage, so a 30B-A3B model
+runs in under 2 GiB of RAM.
 
 ## Licence
 

@@ -65,6 +65,7 @@ pub fn decode(src: &[u8], dtype: crate::gguf::TensorType, dst: &mut [f32]) {
         T::F16 => f16_to_f32(src, dst),
         T::BF16 => bf16_to_f32(src, dst),
         T::Q4K => dequant_q4_k(src, dst),
+        T::Q5K => dequant_q5_k(src, dst),
         T::Q6K => dequant_q6_k(src, dst),
         T::Q8_0 => dequant_q8_0(src, dst),
         // Quantised types are rejected at load time for now; see README roadmap.
@@ -163,6 +164,41 @@ pub fn dequant_q6_k(src: &[u8], dst: &mut [f32]) {
             ql_off += 64;
             qh_off += 32;
             sc_off += 8;
+        }
+    }
+}
+
+/// Decode Q5_K blocks (176 bytes per 256 elements: f16 super-scales,
+/// 12 packed 6-bit scale/min bytes, 32 bytes of high bits, 128 bytes of
+/// 4-bit quants) into f32, llama.cpp reference layout. `dst.len()` must be
+/// a multiple of 256.
+pub fn dequant_q5_k(src: &[u8], dst: &mut [f32]) {
+    let n_blocks = dst.len() / 256;
+    for b in 0..n_blocks {
+        let blk = &src[b * 176..b * 176 + 176];
+        let d = f16_to_f32_one(u16::from_le_bytes([blk[0], blk[1]])) as f64;
+        let min = f16_to_f32_one(u16::from_le_bytes([blk[2], blk[3]])) as f64;
+        let scales = &blk[4..16];
+        let qh = &blk[16..48];
+        let qs = &blk[48..176];
+        let mut is = 0usize;
+        for (step, y) in dst[b * 256..(b + 1) * 256].chunks_exact_mut(64).enumerate() {
+            let (sc, m) = get_scale_min_k4(is, scales);
+            let d1 = d * sc as f64;
+            let m1 = min * m as f64;
+            let (sc, m) = get_scale_min_k4(is + 1, scales);
+            let d2 = d * sc as f64;
+            let m2 = min * m as f64;
+            let u1 = 1u8 << (2 * step);
+            let u2 = 2u8 << (2 * step);
+            let q = &qs[32 * step..32 * step + 32];
+            for (l, v) in y[..32].iter_mut().enumerate() {
+                *v = (d1 * ((q[l] & 0xF) + if qh[l] & u1 != 0 { 16 } else { 0 }) as f64 - m1) as f32;
+            }
+            for (l, v) in y[32..].iter_mut().enumerate() {
+                *v = (d2 * ((q[l] >> 4) + if qh[l] & u2 != 0 { 16 } else { 0 }) as f64 - m2) as f32;
+            }
+            is += 2;
         }
     }
 }
@@ -583,6 +619,49 @@ mod tests {
         assert_eq!(bytes.len(), 210);
         let mut out = vec![0f32; 256];
         dequant_q6_k(&bytes, &mut out);
+        assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn q5_k_block_layout() {
+        // Same construction as q4_k_block_layout, plus the high bit plane:
+        // d = 1.0, every min = 0, qh gates +16 per element.
+        let d: f32 = 1.0;
+        let sc: [u8; 8] = [1, 5, 9, 13, 17, 21, 25, 29];
+        let mut scales = [0u8; 12];
+        for j in 0..4 {
+            scales[j] = sc[j] & 63 | ((sc[j + 4] >> 4) << 6);
+            scales[j + 4] = 0;
+            scales[j + 8] = sc[j + 4] & 0xF;
+        }
+        let mut qs = [0u8; 128];
+        let mut qh = [0u8; 32];
+        let mut expected = vec![0f32; 256];
+        for step in 0..4usize {
+            let u1 = 1u8 << (2 * step);
+            let u2 = 2u8 << (2 * step);
+            for l in 0..32usize {
+                let lo = 1 + ((l * 7 + step) % 14) as u8;
+                let hi = 2 + ((l * 5 + step) % 13) as u8;
+                let b1 = if (l * 3 + step) % 5 == 0 { u1 } else { 0 };
+                let b2 = if (l * 11 + step) % 7 == 0 { u2 } else { 0 };
+                qh[l] |= b1 | b2;
+                qs[32 * step + l] = (lo & 0xF) | ((hi & 0xF) << 4);
+                let v1 = lo + if b1 != 0 { 16 } else { 0 };
+                let v2 = hi + if b2 != 0 { 16 } else { 0 };
+                expected[64 * step + l] = d * sc[2 * step] as f32 * v1 as f32;
+                expected[64 * step + 32 + l] = d * sc[2 * step + 1] as f32 * v2 as f32;
+            }
+        }
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&f16_bits(d).to_le_bytes());
+        bytes.extend_from_slice(&f16_bits(0.0).to_le_bytes());
+        bytes.extend_from_slice(&scales);
+        bytes.extend_from_slice(&qh);
+        bytes.extend_from_slice(&qs);
+        assert_eq!(bytes.len(), 176);
+        let mut out = vec![0f32; 256];
+        dequant_q5_k(&bytes, &mut out);
         assert_eq!(out, expected);
     }
 

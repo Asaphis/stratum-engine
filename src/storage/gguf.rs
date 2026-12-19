@@ -114,6 +114,7 @@ impl GgufModelSource {
             TensorType::BF16 => DType::Bf16,
             TensorType::Q8_0 => DType::Q8_0,
             TensorType::Q4K => DType::Q4K,
+            TensorType::Q5K => DType::Q5K,
             TensorType::Q6K => DType::Q6K,
             other => {
                 return Err(AdapterError::UnsupportedDType {

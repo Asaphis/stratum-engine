@@ -13,7 +13,7 @@
 //! same time, which a single KV cache cannot promise. When the runtime
 //! grows real cross-request batching, it goes behind this same interface.
 
-use crate::architectures::llama::LlamaRuntime;
+use crate::architectures::AnyRuntime;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
@@ -121,7 +121,7 @@ struct Job {
 impl Scheduler {
     /// Start a scheduler thread over the runtime with a queue bound of
     /// `capacity` pending requests.
-    pub fn start(mut runtime: LlamaRuntime, capacity: usize) -> Result<Self, String> {
+    pub fn start(mut runtime: AnyRuntime, capacity: usize) -> Result<Self, String> {
         if capacity == 0 {
             return Err("queue capacity must be above zero".into());
         }
@@ -195,12 +195,12 @@ impl Drop for Scheduler {
     }
 }
 
-fn scheduler_loop(runtime: &mut LlamaRuntime, rx: &Receiver<Job>, counters: &Mutex<Counters>) {
+fn scheduler_loop(runtime: &mut AnyRuntime, rx: &Receiver<Job>, counters: &Mutex<Counters>) {
     for job in rx.iter() {
         let queue_us = job.queued_at.elapsed().as_micros() as u64;
         let started = Instant::now();
         let prompt_tokens = runtime.prompt_tokens(&job.req.prompt) as u64;
-        let ids = runtime.tokenizer.encode(&job.req.prompt);
+        let ids = runtime.tokenizer().encode(&job.req.prompt);
         let result = runtime.generate_ids_checked(
             &ids,
             job.req.max_tokens,
@@ -209,7 +209,7 @@ fn scheduler_loop(runtime: &mut LlamaRuntime, rx: &Receiver<Job>, counters: &Mut
         let total_us = started.elapsed().as_micros() as u64;
         let reply = match result {
             Ok(ids) => {
-                let text = runtime.tokenizer.decode(&ids);
+                let text = runtime.tokenizer().decode(&ids);
                 Ok(Reply {
                     text,
                     prompt_tokens,
@@ -280,7 +280,7 @@ mod tests {
     #[test]
     fn requests_complete_with_measured_costs() {
         let m = model_file("sched1");
-        let rt = LlamaRuntime::open(&m.0).unwrap();
+        let rt = AnyRuntime::open_with(&m.0, usize::MAX, 0, false).unwrap();
         let sched = Scheduler::start(rt, 8).unwrap();
         let rx = sched.submit(req("hello", 4)).unwrap();
         let reply = rx.recv().unwrap().unwrap();
@@ -298,7 +298,7 @@ mod tests {
     #[test]
     fn bounded_queue_rejects_when_full() {
         let m = model_file("sched2");
-        let rt = LlamaRuntime::open(&m.0).unwrap();
+        let rt = AnyRuntime::open_with(&m.0, usize::MAX, 0, false).unwrap();
         let sched = Scheduler::start(rt, 1).unwrap();
         let first = sched.submit(req("a longer prompt", 200)).unwrap();
         assert!(matches!(sched.submit(req("b", 1)), Err(SubmitError::Full)));
@@ -309,7 +309,7 @@ mod tests {
     #[test]
     fn cancellation_stops_between_tokens() {
         let m = model_file("sched3");
-        let rt = LlamaRuntime::open(&m.0).unwrap();
+        let rt = AnyRuntime::open_with(&m.0, usize::MAX, 0, false).unwrap();
         let sched = Scheduler::start(rt, 8).unwrap();
         let mut r = req("once", 500);
         r.cancel.store(true, Ordering::Relaxed);
@@ -323,7 +323,7 @@ mod tests {
     #[test]
     fn concurrent_requests_keep_their_own_outputs() {
         let m = model_file("sched4");
-        let rt = LlamaRuntime::open(&m.0).unwrap();
+        let rt = AnyRuntime::open_with(&m.0, usize::MAX, 0, false).unwrap();
         let sched: Shared = Arc::new(Scheduler::start(rt, 16).unwrap());
         let mut handles = Vec::new();
         for i in 0..6 {
@@ -352,7 +352,7 @@ mod tests {
     fn concurrency_measurements_at_three_levels() {
         let m = model_file("sched5");
         for &level in &[1usize, 2, 4] {
-            let rt = LlamaRuntime::open(&m.0).unwrap();
+            let rt = AnyRuntime::open_with(&m.0, usize::MAX, 0, false).unwrap();
             let sched = Arc::new(Scheduler::start(rt, 16).unwrap());
             let start = Instant::now();
             let mut handles = Vec::new();

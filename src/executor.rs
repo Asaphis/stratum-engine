@@ -137,6 +137,7 @@ fn decode_into(src: &[u8], dtype: crate::planner::DType, dst: &mut [f32]) {
         crate::planner::DType::F16 => math::f16_to_f32(src, dst),
         crate::planner::DType::Q8_0 => math::dequant_q8_0(src, dst),
         crate::planner::DType::Q4K => math::dequant_q4_k(src, dst),
+        crate::planner::DType::Q5K => math::dequant_q5_k(src, dst),
         crate::planner::DType::Q6K => math::dequant_q6_k(src, dst),
         crate::planner::DType::U8 => {
             for (v, b) in dst.iter_mut().zip(src.iter()) {

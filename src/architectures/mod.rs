@@ -2,3 +2,146 @@
 //! onto the planner, pool, and endpoint contracts; nothing here reads
 //! storage directly except through a `WeightSource`.
 pub mod llama;
+pub mod qwen3_moe;
+
+use crate::accounting::{MemoryReport, PerfCounters};
+use crate::buffer_pool::PoolCounters;
+use crate::gguf::Gguf;
+use crate::tokenizer::Tokenizer;
+use std::path::Path;
+
+/// Which runtime a model file opens as, chosen from its stored
+/// `general.architecture`. Every command drives the model through this
+/// dispatch; the graph behind each variant is the architecture's own.
+pub enum AnyRuntime {
+    Llama(llama::LlamaRuntime),
+    Qwen3Moe(qwen3_moe::Qwen3MoeRuntime),
+}
+
+impl AnyRuntime {
+    /// Open a GGUF model with the shared runtime knobs, dispatching on the
+    /// architecture it declares.
+    pub fn open_with(
+        path: &Path,
+        max_context: usize,
+        threads: usize,
+        cached: bool,
+    ) -> Result<Self, String> {
+        let gguf = Gguf::open(path).map_err(|e| format!("reading {path:?}: {e}"))?;
+        let arch = gguf
+            .meta_str("general.architecture")
+            .ok_or_else(|| format!("{path:?} declares no general.architecture"))?
+            .to_string();
+        drop(gguf);
+        match arch.as_str() {
+            "llama" => llama::LlamaRuntime::open_with(path, max_context, threads, cached)
+                .map(Self::Llama)
+                .map_err(|e| e.to_string()),
+            "qwen3moe" => qwen3_moe::Qwen3MoeRuntime::open_with(path, max_context, threads, cached)
+                .map(Self::Qwen3Moe)
+                .map_err(|e| e.to_string()),
+            other => Err(format!(
+                "architecture {other} has no runtime yet (supported: llama, qwen3moe)"
+            )),
+        }
+    }
+
+    /// One-line description of the model geometry, for command banners.
+    pub fn model_summary(&self) -> String {
+        match self {
+            Self::Llama(rt) => format!(
+                "{} layers, {} embd, {} heads ({} kv), ctx {}",
+                rt.cfg.layers, rt.cfg.n_embd, rt.cfg.n_heads, rt.cfg.n_kv_heads, rt.cfg.context
+            ),
+            Self::Qwen3Moe(rt) => format!(
+                "{} layers, {} embd, {} heads ({} kv), {} experts ({} used), ctx {}",
+                rt.cfg.layers,
+                rt.cfg.n_embd,
+                rt.cfg.n_heads,
+                rt.cfg.n_kv_heads,
+                rt.cfg.experts,
+                rt.cfg.experts_used,
+                rt.cfg.context
+            ),
+        }
+    }
+
+    pub fn prompt_tokens(&self, prompt: &str) -> usize {
+        match self {
+            Self::Llama(rt) => rt.prompt_tokens(prompt),
+            Self::Qwen3Moe(rt) => rt.prompt_tokens(prompt),
+        }
+    }
+
+    pub fn tokenizer(&self) -> &Tokenizer {
+        match self {
+            Self::Llama(rt) => &rt.tokenizer,
+            Self::Qwen3Moe(rt) => &rt.tokenizer,
+        }
+    }
+
+    pub fn kv_context(&self) -> usize {
+        match self {
+            Self::Llama(rt) => rt.kv_context(),
+            Self::Qwen3Moe(rt) => rt.kv_context(),
+        }
+    }
+
+    pub fn threads(&self) -> usize {
+        match self {
+            Self::Llama(rt) => rt.threads,
+            Self::Qwen3Moe(rt) => rt.threads,
+        }
+    }
+
+    pub fn cached(&self) -> bool {
+        match self {
+            Self::Llama(rt) => rt.cached,
+            Self::Qwen3Moe(rt) => rt.cached,
+        }
+    }
+
+    pub fn memory_report(&self) -> MemoryReport {
+        match self {
+            Self::Llama(rt) => rt.memory_report(),
+            Self::Qwen3Moe(rt) => rt.memory_report(),
+        }
+    }
+
+    pub fn pool_counters(&self) -> PoolCounters {
+        match self {
+            Self::Llama(rt) => rt.pool_counters(),
+            Self::Qwen3Moe(rt) => rt.pool_counters(),
+        }
+    }
+
+    pub fn counters(&self) -> &PerfCounters {
+        match self {
+            Self::Llama(rt) => &rt.counters,
+            Self::Qwen3Moe(rt) => &rt.counters,
+        }
+    }
+
+    pub fn generate(&mut self, prompt: &str, max_tokens: usize) -> Result<String, String> {
+        match self {
+            Self::Llama(rt) => rt.generate(prompt, max_tokens).map_err(|e| e.to_string()),
+            Self::Qwen3Moe(rt) => rt.generate(prompt, max_tokens).map_err(|e| e.to_string()),
+        }
+    }
+
+    pub fn generate_ids_checked(
+        &mut self,
+        prompt: &[usize],
+        max_tokens: usize,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Vec<usize>, String> {
+        match self {
+            Self::Llama(rt) => rt
+                .generate_ids_checked(prompt, max_tokens, stop)
+                .map_err(|e| e.to_string()),
+            Self::Qwen3Moe(rt) => rt
+                .generate_ids_checked(prompt, max_tokens, stop)
+                .map_err(|e| e.to_string()),
+        }
+    }
+}
