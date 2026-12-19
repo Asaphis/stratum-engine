@@ -71,6 +71,14 @@ impl AnyRuntime {
         }
     }
 
+    /// Per layer, per expert: token-routing counts collected this run.
+    pub fn expert_hits(&self) -> &[Vec<u64>] {
+        match self {
+            Self::Llama(_) => &[],
+            Self::Qwen3Moe(rt) => rt.expert_hits(),
+        }
+    }
+
     /// One-line description of the model geometry, for command banners.
     pub fn model_summary(&self) -> String {
         match self {

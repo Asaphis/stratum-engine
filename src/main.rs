@@ -415,6 +415,15 @@ fn cmd_infer(args: &[String]) -> ExitCode {
     for line in rt.counters().to_string().lines() {
         println!("  {line}");
     }
+    if std::env::var_os("STRATUM_ROUTE_STATS").is_some() {
+        for (layer, hits) in rt.expert_hits().iter().enumerate() {
+            for (expert, n) in hits.iter().enumerate() {
+                if *n > 0 {
+                    eprintln!("route {layer} {expert} {n}");
+                }
+            }
+        }
+    }
     ExitCode::SUCCESS
 }
 

@@ -77,6 +77,25 @@ impl MmapWeightSource {
         }
     }
 
+    /// Tell the kernel a range is no longer hot, so its pages stop
+    /// competing with the pinned working set for cache residency.
+    pub fn advise_dontneed(&self, offset: u64, len: u64) {
+        if self.ptr.is_null() || offset >= self.len {
+            return;
+        }
+        let len = len.min(self.len - offset) as usize;
+        if len == 0 {
+            return;
+        }
+        unsafe {
+            libc::madvise(
+                self.ptr.add(offset as usize) as *mut libc::c_void,
+                len,
+                libc::MADV_DONTNEED,
+            );
+        }
+    }
+
     fn slice(&self, offset: u64, len: u64) -> Option<&[u8]> {
         if self.ptr.is_null() || offset.checked_add(len)? > self.len {
             return None;

@@ -179,6 +179,10 @@ pub trait WeightSource: Send + Sync {
     /// background. A no-op for sources without a cache.
     fn advise_willneed(&self, _offset: u64, _len: u64) {}
 
+    /// Tell the kernel a range is no longer hot. A no-op for sources
+    /// without a cache.
+    fn advise_dontneed(&self, _offset: u64, _len: u64) {}
+
     /// Fill the leading `range.len()` bytes of `out` from `range`.
     ///
     /// `out` may be larger than the range (a leased buffer is typically a

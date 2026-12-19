@@ -89,6 +89,11 @@ impl GgufModelSource {
         self.source.advise_willneed(offset, len);
     }
 
+    /// Tell the kernel a range is no longer hot.
+    pub fn advise_dontneed(&self, offset: u64, len: u64) {
+        self.source.advise_dontneed(offset, len);
+    }
+
     /// Bytes before the first tensor: header, metadata key/values, and the
     /// tensor table. This is what parsing holds in memory for the model's
     /// lifetime.

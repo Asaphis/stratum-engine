@@ -214,6 +214,9 @@ pub struct Qwen3MoeRuntime {
     pinned_slabs: usize,
     /// All expert slabs there are.
     total_slabs: usize,
+    /// Per layer, per expert: how many tokens routed to it this run
+    /// (`STRATUM_ROUTE_STATS=1` dumps it after generation).
+    expert_hits: Vec<Vec<u64>>,
     pub tokenizer: Tokenizer,
     pub cfg: Qwen3MoeConfig,
     pool: BufferPool,
@@ -322,6 +325,13 @@ impl Qwen3MoeRuntime {
                 always_active += t.n_bytes;
             }
         }
+        if std::env::var_os("STRATUM_ROUTE_STATS").is_some() {
+            for (layer, kind, e, slab) in &slab_list {
+                if *e == 0 && *slab > 0 {
+                    eprintln!("slab {layer} {kind} {slab}");
+                }
+            }
+        }
         if cached {
             for kinds in expert_pinned.iter_mut() {
                 for kind in kinds.iter_mut() {
@@ -336,6 +346,10 @@ impl Qwen3MoeRuntime {
         } else {
             let mut budget = ram_budget.saturating_sub(always_active);
             pinned_bytes = always_active;
+            // Fill round-robin by expert index, so every layer keeps an
+            // even share of its slabs pinned instead of the first layers
+            // taking everything and the last ones streaming every token.
+            slab_list.sort_by_key(|&(l, k, e, _)| (e, k, l));
             for (layer, kind, e, slab) in slab_list {
                 if slab == 0 || slab > budget {
                     continue;
@@ -415,6 +429,7 @@ impl Qwen3MoeRuntime {
             pinned_bytes,
             pinned_slabs,
             total_slabs,
+            expert_hits: vec![vec![0u64; cfg.experts]; cfg.layers],
             tokenizer,
             cfg,
             pool: BufferPool::new(threads.max(2) * 2, tile_bytes)
@@ -427,6 +442,63 @@ impl Qwen3MoeRuntime {
             threads,
             cached,
         })
+    }
+
+    /// Re-pick which expert slabs the RAM budget pins, from the routing
+    /// counts this run collected: within each layer the most-routed
+    /// experts keep their slabs in the page cache and the cold ones are
+    /// dropped, so the resident set tracks the hot set. Routing is
+    /// heavily skewed, so this lifts RAM coverage far above the flat
+    /// expert-count share the budget buys.
+    pub fn repin_by_frequency(&mut self) {
+        if self.cached || self.pinned_slabs == 0 {
+            return;
+        }
+        let per_layer = (self.pinned_slabs / self.cfg.layers / 3).max(1);
+        let slab_kinds = ["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"];
+        for layer in 0..self.cfg.layers {
+            let n_experts = self.expert_pinned[layer][0].len();
+            let mut order: Vec<usize> = (0..n_experts).collect();
+            order.sort_by_key(|&e| std::cmp::Reverse(self.expert_hits[layer][e]));
+            let hot: std::collections::HashSet<usize> =
+                order.into_iter().take(per_layer).collect();
+            for (kind, suffix) in slab_kinds.iter().enumerate() {
+                let name = format!("blk.{layer}.{suffix}");
+                let Some(t) = self.pinned.tensor_info(&name) else {
+                    continue;
+                };
+                if t.dims.len() != 3 {
+                    continue;
+                }
+                let Ok(dtype) = dtype_of(t.dtype, &name) else {
+                    continue;
+                };
+                let (bs, bb) = dtype.block();
+                let (cols, rows) = (t.dims[0], t.dims[1]);
+                if cols % bs != 0 {
+                    continue;
+                }
+                let slab = rows * (cols / bs * bb);
+                for e in 0..n_experts {
+                    let want = hot.contains(&e);
+                    if want == self.expert_pinned[layer][kind][e] {
+                        continue;
+                    }
+                    self.expert_pinned[layer][kind][e] = want;
+                    let offset = t.offset + e as u64 * slab;
+                    if want {
+                        self.pinned.advise_willneed(offset, slab);
+                    } else {
+                        self.pinned.advise_dontneed(offset, slab);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Per layer, per expert: token-routing counts collected this run.
+    pub fn expert_hits(&self) -> &[Vec<u64>] {
+        &self.expert_hits
     }
 
     /// One line for the perf banner: what the RAM budget covers.
@@ -722,6 +794,10 @@ impl Qwen3MoeRuntime {
     ) -> Result<Vec<Vec<f32>>, InferenceError> {
         let cfg = self.cfg;
         let mut moe = vec![vec![0f32; cfg.n_embd]; h2s.len()];
+
+        for (expert, members) in routed {
+            self.expert_hits[layer][*expert] += members.len() as u64;
+        }
 
         // Gate and up share the normalized inputs; their slabs are separate
         // tensors, so each expert contributes two jobs.
@@ -1192,6 +1268,7 @@ impl Qwen3MoeRuntime {
         let mut logits: Option<Vec<f32>> = batch.last().cloned();
         self.counters.prefill_tokens += prompt.len() as u64;
         self.counters.prefill_us += t_prefill.elapsed().as_micros() as u64;
+        self.repin_by_frequency();
         let eos = self.tokenizer.eos();
         let t_decode = std::time::Instant::now();
         for _ in 0..max_tokens {
@@ -1212,6 +1289,9 @@ impl Qwen3MoeRuntime {
             }
             out.push(next);
             logits = Some(self.forward(next, prompt.len() + out.len() - 1)?);
+            if out.len() % 32 == 0 {
+                self.repin_by_frequency();
+            }
         }
         self.counters.decode_tokens += out.len() as u64;
         self.counters.decode_us += t_decode.elapsed().as_micros() as u64;
@@ -1813,7 +1893,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn ram_budget_pins_experts_in_file_order() {
+    fn ram_budget_pins_experts_round_robin() {
         let dir = std::env::var_os("STRATUM_TEST_DIR")
             .map(std::path::PathBuf::from)
             .or_else(|| {
@@ -1830,7 +1910,8 @@ pub(crate) mod tests {
         let w = write_qwen3moe_gguf(&p);
         // Tiny model: each expert slab is 1536 bytes (24 rows x 64). The
         // always-active weights are every non-expert tensor; the budget
-        // covers them first, then whole slabs in layer/kind/expert order.
+        // covers them first, then whole slabs round-robin by expert index
+        // so every layer keeps the same experts pinned.
         let always: u64 = w
             .iter()
             .filter(|(n, _)| !n.contains("exps"))
@@ -1841,10 +1922,11 @@ pub(crate) mod tests {
         assert_eq!(rt.pinned_slabs, 4);
         assert_eq!(rt.total_slabs, LAYERS * 3 * EXPERTS);
         assert!(rt.expert_pinned[0][0][0], "layer 0 gate e0 pinned");
-        assert!(rt.expert_pinned[0][0][2], "layer 0 gate e2 pinned");
-        assert!(rt.expert_pinned[0][1][0], "4th slab: layer 0 up e0 pinned");
-        assert!(!rt.expert_pinned[0][1][1], "5th slab beyond budget");
-        assert!(!rt.expert_pinned[1][0][0], "budget ran out before layer 1");
+        assert!(rt.expert_pinned[1][0][0], "layer 1 gate e0 pinned");
+        assert!(rt.expert_pinned[0][1][0], "3rd slab: layer 0 up e0 pinned");
+        assert!(rt.expert_pinned[1][1][0], "4th slab: layer 1 up e0 pinned");
+        assert!(!rt.expert_pinned[0][2][0], "5th slab beyond budget");
+        assert!(!rt.expert_pinned[0][0][1], "e1 is after e0 in round-robin order");
         // Everything fits: every slab pinned.
         let full = Qwen3MoeRuntime::open_with(&p, usize::MAX, 0, false, u64::MAX).unwrap();
         assert_eq!(full.pinned_slabs, full.total_slabs);
