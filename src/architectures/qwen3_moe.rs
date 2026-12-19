@@ -36,7 +36,6 @@ pub struct Qwen3MoeConfig {
     pub rope_base: f32,
     pub rms_eps: f32,
     pub context: usize,
-    pub vocab: usize,
 }
 
 impl Qwen3MoeConfig {
@@ -79,12 +78,6 @@ impl Qwen3MoeConfig {
                 .meta_f32("qwen3moe.attention.layer_norm_rms_epsilon")
                 .unwrap_or(1e-6),
             context: need("qwen3moe.context_length")? as usize,
-            vocab: g
-                .meta_array("tokenizer.ggml.tokens")
-                .map(|a| a.len())
-                .ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidData, "missing tokenizer.ggml.tokens")
-                })?,
         })
     }
 
@@ -240,9 +233,6 @@ pub struct Qwen3MoeRuntime {
     metadata_bytes: u64,
     pub threads: usize,
     pub cached: bool,
-    /// `STRATUM_LEGACY_EXEC=1`: run matvecs through the spawn-per-call
-    /// path instead of the persistent pool, for side-by-side comparison.
-    legacy_exec: bool,
     pub counters: PerfCounters,
 }
 
@@ -294,7 +284,7 @@ impl Qwen3MoeRuntime {
         // slabs in file order. `cached` already pins everything, so the
         // map marks every slab pinned and the budget accounts the file.
         let mut expert_pinned: Vec<[Vec<bool>; 3]> = Vec::new();
-        let mut pinned_bytes = 0u64;
+        let mut pinned_bytes;
         let mut pinned_slabs = 0usize;
         let mut total_slabs = 0usize;
         let slab_kinds = ["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"];
@@ -448,7 +438,6 @@ impl Qwen3MoeRuntime {
             pinned_slabs,
             total_slabs,
             expert_hits: vec![vec![0u64; cfg.experts]; cfg.layers],
-            legacy_exec,
             tokenizer,
             cfg,
             mvp: MatVecPool::with_mode(threads.max(1), tile_bytes, legacy_exec)
@@ -725,35 +714,6 @@ impl Qwen3MoeRuntime {
         )
     }
 
-    /// One expert slab's matvec: planned over the slab's rows, served from
-    /// the page cache when the RAM budget pinned this slab, direct from
-    /// storage otherwise.
-    fn expert_matvec(
-        &mut self,
-        layer: usize,
-        kind: usize,
-        name: &str,
-        expert: usize,
-        x: &[f32],
-    ) -> Result<Vec<f32>, InferenceError> {
-        let meta = self.expert_meta(name, expert)?;
-        let pinned = self.expert_pinned[layer][kind][expert];
-        let source = if pinned {
-            &self.pinned
-        } else {
-            &self.streamed
-        };
-        Self::matvec_on(
-            &mut self.planner,
-            &self.mvp,
-            &mut self.counters,
-            source,
-            &meta,
-            x,
-            pinned,
-        )
-    }
-
     /// One expert-slab job list executed as grouped matvecs: jobs are
     /// partitioned by whether the RAM budget pinned their slabs, and each
     /// partition runs as a single grouped call whose tiles are shared by all
@@ -863,7 +823,7 @@ impl Qwen3MoeRuntime {
             .collect();
         let down_outs = self.run_expert_jobs(layer, &down_jobs, &down_inputs)?;
 
-        for (k, (expert, members)) in routed.iter().enumerate() {
+        for (k, (_expert, members)) in routed.iter().enumerate() {
             let downs = &down_outs[k];
             for (mi, (ti, weight)) in members.iter().enumerate() {
                 for (m, d) in moe[*ti].iter_mut().zip(downs[mi].iter()) {
@@ -1133,7 +1093,7 @@ impl Qwen3MoeRuntime {
                 cfg.context
             )));
         }
-        let n_embd = cfg.n_embd;
+        let _n_embd = cfg.n_embd;
         let kv_dim = cfg.kv_dim();
         let group = cfg.n_heads / cfg.n_kv_heads;
 
@@ -1469,7 +1429,7 @@ pub(crate) mod tests {
 
     pub(crate) fn write_qwen3moe_gguf(path: &std::path::Path) -> HashMap<String, Vec<f32>> {
         let tensors = tensor_set();
-        let mut by_name: HashMap<String, Vec<f32>> = tensors
+        let by_name: HashMap<String, Vec<f32>> = tensors
             .iter()
             .map(|(n, _, d)| (n.clone(), d.clone()))
             .collect();
@@ -1792,7 +1752,6 @@ pub(crate) mod tests {
         assert_eq!(rt.cfg.kv_dim(), N_KV * HEAD_DIM);
         assert_eq!(rt.cfg.experts, EXPERTS);
         assert_eq!(rt.cfg.experts_used, EXPERTS_USED);
-        assert_eq!(rt.cfg.vocab, VOCAB);
         std::fs::remove_file(p).ok();
     }
 

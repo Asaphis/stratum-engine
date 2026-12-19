@@ -690,7 +690,7 @@ fn cmd_meta(args: &[String]) -> ExitCode {
     for (k, v) in keys {
         if k.contains("tokenizer") { continue; }
         let rendered = match v {
-            gguf::Value::Array(_, items) => {
+            gguf::Value::Array(items) => {
                 if items.len() > 8 { format!("[{} items]", items.len()) } else { format!("{items:?}") }
             }
             other => format!("{other:?}"),

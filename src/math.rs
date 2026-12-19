@@ -210,10 +210,6 @@ pub fn dequant_q5_k(src: &[u8], dst: &mut [f32]) {
 /// and a full extra pass over the data. On a 15360x3840 tensor that is 236 MB
 /// of temporary allocation per layer, forty-eight times per token. Fusing the
 /// conversion into the multiply keeps the working set to the row being read.
-pub fn matvec_bf16(w: &[u8], x: &[f32], out: &mut [f32], n_in: usize) {
-    matvec_bf16_mt(w, x, out, n_in, 1)
-}
-
 /// Threaded variant. Rows are independent, so this scales linearly with
 /// cores — the single largest compute win available without a GPU.
 pub fn matvec_bf16_mt(w: &[u8], x: &[f32], out: &mut [f32], n_in: usize, threads: usize) {
@@ -270,17 +266,6 @@ pub fn dot_bf16(a: &[u8], b: &[f32]) -> f32 {
         sum += f32::from_bits((bits as u32) << 16) * b[i];
     }
     sum
-}
-
-/// `out[j] = sum_i w[j * n_in + i] * x[i]` for every output row `j`.
-///
-/// `w` is row-major with `n_in` contiguous values per row, matching the GGUF
-/// layout where `dims[0]` is the input width.
-pub fn matvec(w: &[f32], x: &[f32], out: &mut [f32], n_in: usize) {
-    for (j, o) in out.iter_mut().enumerate() {
-        let row = &w[j * n_in..j * n_in + n_in];
-        *o = dot(row, x);
-    }
 }
 
 /// Dot product, chunked so the accumulation vectorises.
@@ -423,12 +408,14 @@ mod tests {
         let x = [1.0f32, 1.0, 1.0];
 
         let mut fused = [0f32; 2];
-        matvec_bf16(&bytes, &x, &mut fused, 3);
+        matvec_bf16_mt(&bytes, &x, &mut fused, 3, 1);
         assert_eq!(fused[0], 6.0);
         assert_eq!(fused[1], 15.0);
 
         let mut decoded = [0f32; 2];
-        matvec(&vals, &x, &mut decoded, 3);
+        for (j, o) in decoded.iter_mut().enumerate() {
+            *o = dot(&vals[j * 3..j * 3 + 3], &x);
+        }
         assert_eq!(fused, decoded);
     }
 
@@ -445,17 +432,6 @@ mod tests {
         let expected = dot(&decoded_vals, &b);
         let got = dot_bf16(&bytes, &b);
         assert!((got - expected).abs() < 1e-3);
-    }
-
-    #[test]
-    fn matvec_shape() {
-        // 2 rows of 3 inputs.
-        let w = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
-        let x = [1.0, 1.0, 1.0];
-        let mut out = [0f32; 2];
-        matvec(&w, &x, &mut out, 3);
-        assert_eq!(out[0], 6.0);
-        assert_eq!(out[1], 15.0);
     }
 
     #[test]
@@ -576,7 +552,7 @@ mod tests {
             ql[l + 32] = (e2 & 0xF) | ((e4 & 0xF) << 4);
             qh[l] = ((e1 >> 4) & 3) | (((e2 >> 4) & 3) << 2)
                 | (((e3 >> 4) & 3) << 4) | (((e4 >> 4) & 3) << 6);
-            let s = |k: usize| (k as i8 * 3 + 1);
+            let s = |k: usize| k as i8 * 3 + 1;
             sc[is] = s(is);
             sc[is + 2] = s(is + 2);
             sc[is + 4] = s(is + 4);

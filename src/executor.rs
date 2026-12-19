@@ -493,7 +493,7 @@ pub fn run_matvec_groups_stats_parallel(
                         });
 
                         let outcome: Result<(), SliceError> = (|| {
-                            let mut cur: Option<Lease> = None;
+                            let mut cur: Option<Lease>;
                             let mut in_flight = false;
                             for (i, (gi, tile)) in chunk.iter().enumerate() {
                                 let len = tile.range.len as usize;
@@ -559,7 +559,7 @@ pub fn run_matvec_groups_stats_parallel(
                                     )?;
                                 }
                                 stats.compute_us += t_compute.elapsed().as_micros() as u64;
-                                cur = None;
+                                drop(cur.take());
                             }
                             Ok(())
                         })();
@@ -811,7 +811,7 @@ fn process_chunk(
         });
 
         let outcome: Result<(), SliceError> = (|| {
-            let mut cur: Option<Lease> = None;
+            let mut cur: Option<Lease>;
             let mut in_flight = false;
             for (i, (gi, tile)) in chunk.iter().enumerate() {
                 let len = tile.range.len as usize;
@@ -850,7 +850,7 @@ fn process_chunk(
                     endpoint.execute(&ops[*gi], tile, lease.as_slice(len), input, &mut locals[*gi][j])?;
                 }
                 stats.compute_us += t_compute.elapsed().as_micros() as u64;
-                cur = None;
+                drop(cur.take());
             }
             Ok(())
         })();

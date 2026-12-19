@@ -8,7 +8,6 @@
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
-use std::os::unix::io::AsRawFd;
 use std::path::Path;
 
 /// Alignment required by `O_DIRECT` on every filesystem we target.
@@ -44,10 +43,6 @@ impl DirectFile {
 
     pub fn len(&self) -> u64 {
         self.len
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
     }
 
     /// Read `buf.len()` bytes starting at `offset`.
@@ -114,23 +109,6 @@ impl DirectFile {
             filled += n;
         }
         Ok(filled)
-    }
-
-    /// Hint the kernel that this range will be needed soon.
-    ///
-    /// Best effort: a failure here is never fatal, the read below still works.
-    pub fn advise_willneed(&self, offset: u64, len: u64) {
-        let end = (offset + len).min(self.len);
-        if end > offset {
-            unsafe {
-                libc::posix_fadvise(
-                    self.file.as_raw_fd(),
-                    offset as libc::off_t,
-                    (end - offset) as libc::off_t,
-                    libc::POSIX_FADV_WILLNEED,
-                );
-            }
-        }
     }
 }
 

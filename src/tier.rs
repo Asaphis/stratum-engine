@@ -17,7 +17,7 @@
 //! give the most coverage per byte — but the tensors are all needed, so the
 //! real rule is: pin as much as the budget allows, largest-value first.
 
-use crate::gguf::{Gguf, TensorInfo};
+use crate::gguf::Gguf;
 use std::io;
 use std::path::Path;
 
@@ -47,19 +47,6 @@ pub struct Split {
 }
 
 impl Split {
-    pub fn total(&self) -> u64 {
-        self.ram_bytes + self.disk_bytes
-    }
-
-    /// Share of a full pass that comes from RAM.
-    pub fn ram_fraction(&self) -> f64 {
-        if self.total() == 0 {
-            0.0
-        } else {
-            self.ram_bytes as f64 / self.total() as f64
-        }
-    }
-
     /// Bytes that must stream on every pass.
     pub fn stream_per_pass(&self) -> u64 {
         self.disk_bytes
@@ -180,15 +167,6 @@ impl RamTier {
             .and_then(|slot| self.data.get(slot))
             .map(|d| &d[..len.min(d.len())])
     }
-
-    pub fn bytes(&self) -> u64 {
-        self.data.iter().map(|d| d.len() as u64).sum()
-    }
-
-    pub fn tensors(&self) -> usize {
-        self.index.iter().filter(|s| s.is_some()).count()
-    }
-
 }
 
 
@@ -206,16 +184,15 @@ mod tests {
             ram_tensors: 3,
             disk_tensors: 1,
         };
-        assert_eq!(s.total(), 100);
-        assert!((s.ram_fraction() - 0.75).abs() < 1e-9);
         assert_eq!(s.stream_per_pass(), 25);
     }
 
     #[test]
     fn empty_split_is_zero() {
         let s = Split::default();
-        assert_eq!(s.total(), 0);
-        assert_eq!(s.ram_fraction(), 0.0);
+        assert_eq!(s.ram_bytes, 0);
+        assert_eq!(s.disk_bytes, 0);
+        assert_eq!(s.stream_per_pass(), 0);
     }
 }
 

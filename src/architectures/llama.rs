@@ -33,19 +33,19 @@ pub struct LlamaConfig {
     pub rope_base: f32,
     pub rms_eps: f32,
     pub context: usize,
-    pub vocab: usize,
 }
 
 impl LlamaConfig {
     fn from_gguf(g: &Gguf) -> io::Result<Self> {
+        let arch = g.meta_str("general.architecture").unwrap_or("llama").to_string();
         let need = |key: &str| -> io::Result<usize> {
             g.meta_u64(key)
                 .map(|v| v as usize)
                 .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("missing {key}")))
         };
-        let n_embd = need("llama.embedding_length")?;
-        let n_heads = need("llama.attention.head_count")?;
-        let n_kv_heads = need("llama.attention.head_count_kv")?;
+        let n_embd = need(&format!("{arch}.embedding_length"))?;
+        let n_heads = need(&format!("{arch}.attention.head_count"))?;
+        let n_kv_heads = need(&format!("{arch}.attention.head_count_kv"))?;
         if n_heads == 0 || n_heads % n_kv_heads != 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -53,24 +53,20 @@ impl LlamaConfig {
             ));
         }
         Ok(Self {
-            layers: need("llama.block_count")?,
+            layers: need(&format!("{arch}.block_count"))?,
             n_embd,
             n_heads,
             n_kv_heads,
             head_dim: n_embd / n_heads,
-            ffn: need("llama.feed_forward_length")?,
-            rope_dim: need("llama.rope.dimension_count")?,
-            rope_base: g.meta_f32("llama.rope.freq_base").unwrap_or(10_000.0),
+            ffn: need(&format!("{arch}.feed_forward_length"))?,
+            rope_dim: need(&format!("{arch}.rope.dimension_count"))?,
+            rope_base: g
+                .meta_f32(&format!("{arch}.rope.freq_base"))
+                .unwrap_or(10_000.0),
             rms_eps: g
-                .meta_f32("llama.attention.layer_norm_rms_epsilon")
+                .meta_f32(&format!("{arch}.attention.layer_norm_rms_epsilon"))
                 .unwrap_or(1e-5),
-            context: need("llama.context_length")?,
-            vocab: g
-                .meta_array("tokenizer.ggml.tokens")
-                .map(|a| a.len())
-                .ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidData, "missing tokenizer.ggml.tokens")
-                })?,
+            context: need(&format!("{arch}.context_length"))?,
         })
     }
 
@@ -201,18 +197,6 @@ impl LlamaRuntime {
             .map(|n| n.get())
             .unwrap_or(1)
             .min(8)
-    }
-
-    /// Open a model with the full context its metadata declares.
-    pub fn open(path: &Path) -> Result<Self, InferenceError> {
-        Self::open_with_limits(path, usize::MAX)
-    }
-
-    /// Open a model with an explicit context limit: the KV cache is sized for
-    /// the model's context clamped to `max_context`, and any position past
-    /// that limit is rejected instead of silently overrunning the cache.
-    pub fn open_with_limits(path: &Path, max_context: usize) -> Result<Self, InferenceError> {
-        Self::open_with(path, max_context, 0, false)
     }
 
     /// Open with every runtime knob explicit. `threads` of 0 selects
@@ -789,8 +773,17 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn write_llama_gguf(path: &std::path::Path) -> HashMap<String, Vec<f32>> {
+        write_dense_gguf_arch(path, "llama")
+    }
+
+    /// Same synthetic dense model, with the metadata keys and the declared
+    /// architecture renamed, so prefix-aware config parsing is testable.
+    pub(crate) fn write_dense_gguf_arch(
+        path: &std::path::Path,
+        arch: &str,
+    ) -> HashMap<String, Vec<f32>> {
         let tensors = tensor_set();
-        let mut by_name: HashMap<String, Vec<f32>> = tensors
+        let by_name: HashMap<String, Vec<f32>> = tensors
             .iter()
             .map(|(n, _, d)| (n.clone(), d.clone()))
             .collect();
@@ -854,26 +847,32 @@ pub(crate) mod tests {
         let mut kv_n: u64 = 0;
         kv(&mut out, "general.architecture", &{
             let mut b = 8u32.to_le_bytes().to_vec();
-            b.extend_from_slice(&("llama".len() as u64).to_le_bytes());
-            b.extend_from_slice(b"llama");
+            b.extend_from_slice(&(arch.len() as u64).to_le_bytes());
+            b.extend_from_slice(arch.as_bytes());
             b
         });
         kv_n += 1;
         for (k, v) in [
-            ("llama.block_count", u32kv(LAYERS as u32)),
-            ("llama.embedding_length", u32kv(N_EMBD as u32)),
-            ("llama.attention.head_count", u32kv(N_HEADS as u32)),
-            ("llama.attention.head_count_kv", u32kv(N_KV as u32)),
-            ("llama.feed_forward_length", u32kv(FFN as u32)),
-            ("llama.rope.dimension_count", u32kv(HEAD_DIM as u32)),
-            ("llama.context_length", u32kv(CONTEXT as u32)),
-            ("llama.attention.layer_norm_rms_epsilon", f32kv(1e-5)),
-            ("llama.rope.freq_base", f32kv(10_000.0)),
-            ("tokenizer.ggml.bos_token_id", u32kv(2)),
-            ("tokenizer.ggml.eos_token_id", u32kv(1)),
-            ("tokenizer.ggml.add_space_prefix", boolkv(false)),
+            (format!("{arch}.block_count"), u32kv(LAYERS as u32)),
+            (format!("{arch}.embedding_length"), u32kv(N_EMBD as u32)),
+            (format!("{arch}.attention.head_count"), u32kv(N_HEADS as u32)),
+            (
+                format!("{arch}.attention.head_count_kv"),
+                u32kv(N_KV as u32),
+            ),
+            (format!("{arch}.feed_forward_length"), u32kv(FFN as u32)),
+            (format!("{arch}.rope.dimension_count"), u32kv(HEAD_DIM as u32)),
+            (format!("{arch}.context_length"), u32kv(CONTEXT as u32)),
+            (
+                format!("{arch}.attention.layer_norm_rms_epsilon"),
+                f32kv(1e-5),
+            ),
+            (format!("{arch}.rope.freq_base"), f32kv(10_000.0)),
+            ("tokenizer.ggml.bos_token_id".to_string(), u32kv(2)),
+            ("tokenizer.ggml.eos_token_id".to_string(), u32kv(1)),
+            ("tokenizer.ggml.add_space_prefix".to_string(), boolkv(false)),
         ] {
-            kv(&mut out, k, &v);
+            kv(&mut out, &k, &v);
             kv_n += 1;
         }
         let pieces: Vec<String> = (0..VOCAB).map(|i| format!("tok{i}")).collect();
@@ -1040,7 +1039,7 @@ pub(crate) mod tests {
     pub(crate) fn open_synthetic(tag: &str) -> (std::path::PathBuf, LlamaRuntime, HashMap<String, Vec<f32>>) {
         let p = temp_path(tag);
         let w = write_llama_gguf(&p);
-        let rt = LlamaRuntime::open(&p).unwrap();
+        let rt = LlamaRuntime::open_with(&p, usize::MAX, 0, false).unwrap();
         (p, rt, w)
     }
 
@@ -1066,7 +1065,16 @@ pub(crate) mod tests {
         assert_eq!(rt.cfg.n_embd, N_EMBD);
         assert_eq!(rt.cfg.n_heads, N_HEADS);
         assert_eq!(rt.cfg.kv_dim(), N_KV * HEAD_DIM);
-        assert_eq!(rt.cfg.vocab, VOCAB);
+        std::fs::remove_file(p).ok();
+    }
+
+    #[test]
+    fn qwen2_metadata_opens_through_the_same_runtime() {
+        let p = temp_path("qwen2-arch");
+        write_dense_gguf_arch(&p, "qwen2");
+        let rt = LlamaRuntime::open_with(&p, usize::MAX, 0, false).unwrap();
+        assert_eq!(rt.cfg.layers, LAYERS);
+        assert_eq!(rt.cfg.context, CONTEXT);
         std::fs::remove_file(p).ok();
     }
 
@@ -1183,7 +1191,7 @@ pub(crate) mod tests {
 
     #[test]
     fn decode_turns_ids_into_pieces() {
-        let (p, mut rt, _w) = open_synthetic("dec");
+        let (p, rt, _w) = open_synthetic("dec");
         let s = rt.tokenizer.decode(&[3, 4]);
         assert_eq!(s, "tok3tok4");
         std::fs::remove_file(p).ok();
@@ -1201,10 +1209,10 @@ pub(crate) mod tests {
     fn open_with_limits_clamps_the_kv_cache() {
         let p = temp_path("limits");
         write_llama_gguf(&p);
-        let full = LlamaRuntime::open(&p).unwrap();
+        let full = LlamaRuntime::open_with(&p, usize::MAX, 0, false).unwrap();
         assert_eq!(full.kv_context(), CONTEXT);
 
-        let mut rt = LlamaRuntime::open_with_limits(&p, 3).unwrap();
+        let mut rt = LlamaRuntime::open_with(&p, 3, 0, false).unwrap();
         assert_eq!(rt.kv_context(), 3);
         let kv_expected = (LAYERS * 3 * rt.cfg.kv_dim() * 2 * 4) as u64;
         assert_eq!(rt.memory_report().kv_state_bytes, kv_expected);
@@ -1214,7 +1222,7 @@ pub(crate) mod tests {
         let err = rt.forward(1, 3).unwrap_err();
         assert!(err.to_string().contains("context limit"), "{err}");
 
-        assert!(LlamaRuntime::open_with_limits(&p, 0).is_err());
+        assert!(LlamaRuntime::open_with(&p, 0, 0, false).is_err());
         std::fs::remove_file(&p).ok();
     }
 

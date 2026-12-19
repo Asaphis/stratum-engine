@@ -13,7 +13,6 @@ use std::path::Path;
 
 pub struct Tokenizer {
     pieces: Vec<String>,
-    scores: Vec<f32>,
     types: Vec<i32>,
     piece_to_id: HashMap<String, usize>,
     bos: Option<usize>,
@@ -76,11 +75,6 @@ impl Tokenizer {
             .map(|v| v.as_str().unwrap_or("").to_string())
             .collect();
 
-        let scores = g
-            .meta_array("tokenizer.ggml.scores")
-            .map(|a| a.iter().map(|v| v.as_f32().unwrap_or(0.0)).collect())
-            .unwrap_or_else(|| vec![0.0; pieces.len()]);
-
         let types: Vec<i32> = g
             .meta_array("tokenizer.ggml.token_type")
             .map(|a| {
@@ -134,7 +128,6 @@ impl Tokenizer {
 
         Ok(Self {
             pieces,
-            scores,
             types,
             piece_to_id,
             bos,
@@ -158,7 +151,7 @@ impl Tokenizer {
                     Some((a, b)) => (a.to_string(), b.to_string()),
                     None => continue,
                 },
-                Value::Array(_, parts) if parts.len() == 2 => {
+                Value::Array(parts) if parts.len() == 2 => {
                     let a = parts[0].as_str().unwrap_or_default().to_string();
                     let b = parts[1].as_str().unwrap_or_default().to_string();
                     (a, b)
@@ -183,18 +176,6 @@ impl Tokenizer {
     }
 
     /// Whether this tokenizer is byte-level BPE (the Llama 3 family).
-    pub fn is_bpe(&self) -> bool {
-        self.bpe.is_some()
-    }
-
-    pub fn vocab_size(&self) -> usize {
-        self.pieces.len()
-    }
-
-    pub fn bos(&self) -> Option<usize> {
-        self.bos
-    }
-
     pub fn eos(&self) -> Option<usize> {
         self.eos
     }
@@ -282,11 +263,6 @@ impl Tokenizer {
                 }
             }
         }
-    }
-
-    /// Whether this model wants a leading boundary marker on fresh text.
-    pub fn add_space_prefix(&self) -> bool {
-        self.add_space_prefix
     }
 
     /// Longest-match segmentation of already-normalised text, with no BOS.
@@ -421,10 +397,6 @@ impl Tokenizer {
             }
         }
         String::from_utf8_lossy(&bytes).into_owned()
-    }
-
-    pub fn scores(&self) -> &[f32] {
-        &self.scores
     }
 }
 
@@ -567,7 +539,6 @@ mod tests {
         byte_pieces.insert(2usize, 0x41u8);
         Tokenizer {
             pieces,
-            scores: vec![0.0; 4],
             types: vec![1, 1, 6, 1],
             piece_to_id,
             bos: None,
@@ -604,7 +575,6 @@ mod tests {
         let encoder = byte_encoder();
         let byte_decoder: HashMap<char, u8> = (0..=255u8).map(|b| (encoder[b as usize], b)).collect();
         Tokenizer {
-            scores: vec![0.0; pieces.len()],
             pieces,
             types: vec![3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
             piece_to_id,
@@ -620,7 +590,7 @@ mod tests {
     #[test]
     fn bpe_encodes_and_decodes_round_trip() {
         let t = bpe_toy();
-        assert!(t.is_bpe());
+        assert!(t.bpe.is_some());
         let ids = t.encode("byte");
         // bos absent, merges build the single piece "byte"
         assert_eq!(ids, vec![7]);
@@ -701,7 +671,6 @@ mod tests {
             .enumerate()
         {
             t.pieces.push(piece.to_string());
-            t.scores.push(0.0);
             t.types.push(3);
             t.piece_to_id.insert(piece.to_string(), 3 + i);
         }
@@ -719,7 +688,6 @@ mod tests {
         for piece in pieces {
             let id = t.pieces.len();
             t.pieces.push(piece.to_string());
-            t.scores.push(0.0);
             t.types.push(3);
             t.piece_to_id.insert(piece.to_string(), id);
             ids.insert(piece.to_string(), id);
@@ -749,7 +717,7 @@ mod tests {
             &["<|start_header_id|>", "<|end_header_id|>", "<|eot_id|>"],
         );
         let header = ids["<|start_header_id|>"];
-        let header_end = ids["<|end_header_id|>"];
+        let _header_end = ids["<|end_header_id|>"];
         let eot = ids["<|eot_id|>"];
         let out = t.chat_prompt("Hello world");
         assert_eq!(out[0], header, "must open with the user header");
@@ -770,7 +738,7 @@ mod tests {
 
     #[test]
     fn vocab_size_matches() {
-        assert_eq!(toy().vocab_size(), 4);
+        assert_eq!(toy().pieces.len(), 4);
     }
 
     #[test]
@@ -779,7 +747,7 @@ mod tests {
         // must be tokenized without SentencePiece's leading boundary marker.
         // "Hello" is id 3, "▁Hello" is id 0.
         let t = toy_with_prefix(false);
-        assert!(!t.add_space_prefix());
+        assert!(!t.add_space_prefix);
         assert_eq!(t.encode("Hello"), vec![3], "must not prepend the boundary");
     }
 
@@ -788,7 +756,7 @@ mod tests {
         // The SentencePiece default: a fresh chunk of text starts with the
         // boundary marker.
         let t = toy_with_prefix(true);
-        assert!(t.add_space_prefix());
+        assert!(t.add_space_prefix);
         assert_eq!(t.encode("Hello"), vec![0], "must prepend the boundary");
     }
 

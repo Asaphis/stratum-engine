@@ -37,9 +37,11 @@ impl AnyRuntime {
             .to_string();
         drop(gguf);
         match arch.as_str() {
-            "llama" => llama::LlamaRuntime::open_with(path, max_context, threads, cached)
-                .map(Self::Llama)
-                .map_err(|e| e.to_string()),
+            "llama" | "qwen2" | "mistral" => {
+                llama::LlamaRuntime::open_with(path, max_context, threads, cached)
+                    .map(Self::Llama)
+                    .map_err(|e| e.to_string())
+            }
             "qwen3moe" => {
                 qwen3_moe::Qwen3MoeRuntime::open_with(
                     path,
@@ -52,7 +54,7 @@ impl AnyRuntime {
                 .map_err(|e| e.to_string())
             }
             other => Err(format!(
-                "architecture {other} has no runtime yet (supported: llama, qwen3moe)"
+                "architecture {other} has no runtime yet (supported: llama, qwen2, mistral, qwen3moe)"
             )),
         }
     }
@@ -84,7 +86,7 @@ impl AnyRuntime {
     pub fn phase_stats(&self) -> (u64, u64, u64) {
         match self {
             Self::Llama(_) => (0, 0, 0),
-            Self::Qwen3Moe(rt) => qwen3_moe::phase_stats(),
+            Self::Qwen3Moe(_rt) => qwen3_moe::phase_stats(),
         }
     }
 

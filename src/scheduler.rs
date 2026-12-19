@@ -17,7 +17,7 @@ use crate::architectures::AnyRuntime;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 /// One submitted request.
 pub struct Request {
@@ -56,10 +56,6 @@ pub struct Reply {
     pub prompt_tokens: u64,
     /// Tokens actually generated (after EOS and cancellation).
     pub completion_tokens: u64,
-    /// Time from submission to reply, in microseconds.
-    pub total_us: u64,
-    /// Time the request sat in the queue, in microseconds.
-    pub queue_us: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -214,8 +210,6 @@ fn scheduler_loop(runtime: &mut AnyRuntime, rx: &Receiver<Job>, counters: &Mutex
                     text,
                     prompt_tokens,
                     completion_tokens: ids.len() as u64,
-                    total_us,
-                    queue_us,
                 })
             }
             Err(e) => Err(e.to_string()),
@@ -233,34 +227,19 @@ fn scheduler_loop(runtime: &mut AnyRuntime, rx: &Receiver<Job>, counters: &Mutex
     }
 }
 
-/// A trivially clonable handle used by tests and the server to share one
-/// scheduler across threads.
-pub type Shared = Arc<Scheduler>;
-
-/// Wait for a reply with a timeout, so a hung request cannot pin a caller
-/// forever. The runtime has its own context limits, so this only guards
-/// against pathological queues.
-pub fn recv_timeout(
-    rx: Receiver<Result<Reply, String>>,
-    timeout: Duration,
-) -> Option<Result<Reply, String>> {
-    rx.recv_timeout(timeout).ok()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::architectures::llama::tests::{open_synthetic, temp_path, write_llama_gguf};
-    use std::collections::HashMap;
+    use crate::architectures::llama::tests::{temp_path, write_llama_gguf};
 
     /// Keep the synthetic model file alive for the whole test: the returned
     /// guard deletes it on drop.
-    struct ModelFile(std::path::PathBuf, HashMap<String, Vec<f32>>);
+    struct ModelFile(std::path::PathBuf);
 
     fn model_file(tag: &str) -> ModelFile {
         let p = temp_path(tag);
-        let w = write_llama_gguf(&p);
-        ModelFile(p, w)
+        let _w = write_llama_gguf(&p);
+        ModelFile(p)
     }
 
     impl Drop for ModelFile {
@@ -286,7 +265,6 @@ mod tests {
         let reply = rx.recv().unwrap().unwrap();
         assert!(reply.completion_tokens <= 4);
         assert!(reply.prompt_tokens > 0);
-        assert!(reply.total_us >= reply.queue_us);
         let s = sched.stats();
         assert_eq!(s.completed, 1);
         assert_eq!(s.failed, 0);
@@ -311,7 +289,7 @@ mod tests {
         let m = model_file("sched3");
         let rt = AnyRuntime::open_with(&m.0, usize::MAX, 0, false, u64::MAX).unwrap();
         let sched = Scheduler::start(rt, 8).unwrap();
-        let mut r = req("once", 500);
+        let r = req("once", 500);
         r.cancel.store(true, Ordering::Relaxed);
         let rx = sched.submit(r).unwrap();
         let reply = rx.recv().unwrap().unwrap();
@@ -324,7 +302,7 @@ mod tests {
     fn concurrent_requests_keep_their_own_outputs() {
         let m = model_file("sched4");
         let rt = AnyRuntime::open_with(&m.0, usize::MAX, 0, false, u64::MAX).unwrap();
-        let sched: Shared = Arc::new(Scheduler::start(rt, 16).unwrap());
+        let sched = Arc::new(Scheduler::start(rt, 16).unwrap());
         let mut handles = Vec::new();
         for i in 0..6 {
             let sched = Arc::clone(&sched);
@@ -359,13 +337,15 @@ mod tests {
             for _ in 0..level * 2 {
                 let sched = Arc::clone(&sched);
                 handles.push(std::thread::spawn(move || {
+                    let t0 = Instant::now();
                     let rx = sched.submit(req("once", 2)).unwrap();
-                    rx.recv().unwrap().unwrap()
+                    let _reply = rx.recv().unwrap().unwrap();
+                    t0.elapsed().as_micros() as u64
                 }));
             }
             let mut latencies = Vec::new();
             for h in handles {
-                latencies.push(h.join().unwrap().total_us);
+                latencies.push(h.join().unwrap());
             }
             let wall_us = start.elapsed().as_micros() as f64;
             let s = sched.stats();
