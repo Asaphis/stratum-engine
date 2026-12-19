@@ -1116,7 +1116,7 @@ impl Qwen3MoeRuntime {
 
     /// Encode, generate, decode: the engine's user-visible behaviour.
     pub fn generate(&mut self, prompt: &str, max_tokens: usize) -> Result<String, InferenceError> {
-        let ids = self.tokenizer.encode(prompt);
+        let ids = self.tokenizer.chat_prompt(prompt);
         let new = self.generate_ids(&ids, max_tokens)?;
         Ok(self.tokenizer.decode(&new))
     }

@@ -340,35 +340,50 @@ impl Tokenizer {
         self.encode_normalized(&normalized)
     }
 
-    /// Build the prompt an instruction-tuned Gemma 4 model expects.
+    /// Build the prompt an instruction-tuned model expects.
     ///
-    /// The template this model ships uses `<|turn>` / `<turn|>` markers (not
-    /// the `<start_of_turn>` / `<end_of_turn>` of Gemma 2 and 3), and opens the
-    /// model turn with an empty `thought` channel. Feeding a bare sentence to
-    /// an instruction-tuned model degrades it badly, so the wrapper is part of
+    /// The wrapper is chosen by the turn markers present in the model's own
+    /// vocabulary: Qwen's ChatML (`<|im_start|>`), Llama 3's header pairs
+    /// (`<|start_header_id|>`), or the Gemma 4 `<|turn>` channels. Feeding a
+    /// bare sentence to an instruction-tuned model makes it continue the text
+    /// like a document instead of answering, so the wrapper is part of
     /// correct inference, not decoration.
     pub fn chat_prompt(&self, user: &str) -> Vec<usize> {
-        let mut ids = Vec::new();
-        if let Some(b) = self.bos {
-            ids.push(b);
+        if self.special("<|im_start|>").is_some() {
+            return self.encode(&format!(
+                "<|im_start|>user\n{user}<|im_end|>\n<|im_start|>assistant\n"
+            ));
         }
-        // Each marker is pushed as its own single special token.
-        fn push(ids: &mut Vec<usize>, tok: &Tokenizer, piece: &str) {
-            if let Some(id) = tok.special(piece) {
-                ids.push(id);
+        if self.special("<|start_header_id|>").is_some() {
+            return self.encode(&format!(
+                "<|start_header_id|>user<|end_header_id|>\n\n{user}<|eot_id|>\
+                 <|start_header_id|>assistant<|end_header_id|>\n\n"
+            ));
+        }
+        if self.special("<|turn>").is_some() {
+            let mut ids = Vec::new();
+            if let Some(b) = self.bos {
+                ids.push(b);
             }
+            // Each marker is pushed as its own single special token.
+            fn push(ids: &mut Vec<usize>, tok: &Tokenizer, piece: &str) {
+                if let Some(id) = tok.special(piece) {
+                    ids.push(id);
+                }
+            }
+            push(&mut ids, self, "<|turn>");
+            ids.extend(self.encode_body("user\n"));
+            ids.extend(self.encode_body(user));
+            push(&mut ids, self, "<turn|>");
+            ids.extend(self.encode_body("\n"));
+            push(&mut ids, self, "<|turn>");
+            ids.extend(self.encode_body("model\n"));
+            push(&mut ids, self, "<|channel>");
+            ids.extend(self.encode_body("thought\n"));
+            push(&mut ids, self, "<channel|>");
+            return ids;
         }
-        push(&mut ids, self, "<|turn>");
-        ids.extend(self.encode_body("user\n"));
-        ids.extend(self.encode_body(user));
-        push(&mut ids, self, "<turn|>");
-        ids.extend(self.encode_body("\n"));
-        push(&mut ids, self, "<|turn>");
-        ids.extend(self.encode_body("model\n"));
-        push(&mut ids, self, "<|channel>");
-        ids.extend(self.encode_body("thought\n"));
-        push(&mut ids, self, "<channel|>");
-        ids
+        self.encode(user)
     }
 
     /// Concatenate pieces back into text.
@@ -696,6 +711,61 @@ mod tests {
         assert!(ids.contains(&4), "user turn must be closed with <turn|>");
         assert!(ids.contains(&5), "model turn must open a <|channel>");
         assert_eq!(*ids.last().unwrap(), 6, "must close with <channel|>");
+    }
+
+    /// Extend a toy vocabulary with ChatML-style special tokens.
+    fn with_specials(mut t: Tokenizer, pieces: &[&str]) -> (Tokenizer, HashMap<String, usize>) {
+        let mut ids = HashMap::new();
+        for piece in pieces {
+            let id = t.pieces.len();
+            t.pieces.push(piece.to_string());
+            t.scores.push(0.0);
+            t.types.push(3);
+            t.piece_to_id.insert(piece.to_string(), id);
+            ids.insert(piece.to_string(), id);
+        }
+        (t, ids)
+    }
+
+    #[test]
+    fn chat_prompt_wraps_in_chatml_when_the_model_ships_it() {
+        let (t, ids) = with_specials(bpe_toy(), &["<|im_start|>", "<|im_end|>"]);
+        let im_start = ids["<|im_start|>"];
+        let im_end = ids["<|im_end|>"];
+        let out = t.chat_prompt("Hello world");
+        assert_eq!(out[0], im_start, "the user turn must open");
+        assert_eq!(
+            out.iter().filter(|&&i| i == im_start).count(),
+            2,
+            "one user turn and one assistant turn"
+        );
+        assert!(out.contains(&im_end), "the user turn must be closed");
+    }
+
+    #[test]
+    fn chat_prompt_wraps_in_llama3_headers_when_the_model_ships_them() {
+        let (t, ids) = with_specials(
+            bpe_toy(),
+            &["<|start_header_id|>", "<|end_header_id|>", "<|eot_id|>"],
+        );
+        let header = ids["<|start_header_id|>"];
+        let header_end = ids["<|end_header_id|>"];
+        let eot = ids["<|eot_id|>"];
+        let out = t.chat_prompt("Hello world");
+        assert_eq!(out[0], header, "must open with the user header");
+        assert_eq!(
+            out.iter().filter(|&&i| i == header).count(),
+            2,
+            "one user header and one assistant header"
+        );
+        assert!(out.contains(&eot), "the user turn must close with eot");
+    }
+
+    #[test]
+    fn chat_prompt_leaves_plain_models_alone() {
+        let t = toy();
+        let raw = t.encode("Hello world");
+        assert_eq!(t.chat_prompt("Hello world"), raw, "no markers, no wrapper");
     }
 
     #[test]

@@ -719,7 +719,7 @@ impl LlamaRuntime {
     /// `encode` already opens with BOS; adding it again would feed the model
     /// a doubled start-of-text token.
     pub fn generate(&mut self, prompt: &str, max_tokens: usize) -> Result<String, InferenceError> {
-        let ids = self.tokenizer.encode(prompt);
+        let ids = self.tokenizer.chat_prompt(prompt);
         let new = self.generate_ids(&ids, max_tokens)?;
         Ok(self.tokenizer.decode(&new))
     }
