@@ -190,6 +190,30 @@ impl ExecutionEndpoint for MatVecEndpoint {
         let chunk_bytes = DECODE_CHUNK / bs as usize * bb as usize;
         let x = &input[tile.col_begin as usize..(tile.col_begin + tile.cols) as usize];
         let mut values = [0f32; DECODE_CHUNK];
+
+        // Fast path: the AVX2 dots unpack the packed blocks in registers,
+        // so a whole row is one call and the row bytes come from the tile's
+        // columns, not the tensor's. Block dtypes are always tiled whole
+        // rows; flat dtypes may be column-split.
+        if crate::simd::available() {
+            let tile_row_bytes =
+                op.dtype.row_bytes(tile.cols).map_err(ComputeError::BlockGeometry)? as usize;
+            if tile_bytes.len() == tile.rows as usize * tile_row_bytes {
+                let pre = crate::simd::PreSums::new(x);
+                for r in 0..tile.rows as usize {
+                    let row = tile.row_begin as usize + r;
+                    let base = r * tile_row_bytes;
+                    acc[row] += crate::simd::dot(
+                        op.dtype,
+                        &tile_bytes[base..base + tile_row_bytes],
+                        x,
+                        &pre,
+                    );
+                }
+                return Ok(());
+            }
+        }
+
         for r in 0..tile.rows as usize {
             let row = tile.row_begin as usize + r;
             let row_base = r * row_bytes;

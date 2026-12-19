@@ -20,6 +20,7 @@ mod planner;
 mod scheduler;
 mod server;
 mod pipeline;
+mod simd;
 #[allow(dead_code)]
 mod executor;
 #[allow(dead_code)]
