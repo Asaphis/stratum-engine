@@ -9,7 +9,8 @@
 
 use crate::accounting::{MemoryReport, PerfCounters};
 use crate::executor::{
-    MatVecPool, SliceError,
+    run_matvec_batch_stats_parallel, run_matvec_stats_parallel, MatVecEndpoint, MatVecPool,
+    SliceError,
 };
 use crate::gguf::Gguf;
 use crate::math;
@@ -182,6 +183,8 @@ pub struct LlamaRuntime {
     pub threads: usize,
     /// Whether weight reads go through the page cache instead of O_DIRECT.
     pub cached: bool,
+    /// `STRATUM_LEGACY_EXEC=1`: spawn-per-call execution, for comparison.
+    legacy_exec: bool,
     /// Measurements of the planned path, accumulated across forward passes.
     pub counters: PerfCounters,
 }
@@ -258,13 +261,15 @@ impl LlamaRuntime {
         // while cutting the read count by 1000x; the perf counters exist
         // precisely to measure this choice.
         let tile_bytes = 4 * 1024 * 1024;
+        let legacy_exec = std::env::var_os("STRATUM_LEGACY_EXEC").is_some();
         Ok(Self {
             model,
+            legacy_exec,
             tokenizer,
             cfg,
             // One slot per worker so parallel tile reads never contend; the
             // declared bound stays `slots * 4 MiB`, constant as the model grows.
-            mvp: MatVecPool::new(threads.max(1), tile_bytes)
+            mvp: MatVecPool::with_mode(threads.max(1), tile_bytes, legacy_exec)
                 .map_err(|e| InferenceError::Unsupported(format!("buffer pool: {e}")))?,
             planner: Planner::new(tile_bytes as u64),
             kv_cache,
@@ -316,10 +321,21 @@ impl LlamaRuntime {
 
     fn matvec(&mut self, name: &str, x: &[f32]) -> Result<Vec<f32>, InferenceError> {
         let meta = self.model.tensor_meta(name)?;
-        let (out, stats) = self
-            .mvp
-            .run_matvec_one(&mut self.planner, self.model.arc(), &meta, x)
-            .map_err(InferenceError::from)?;
+        let (out, stats) = if self.legacy_exec {
+            run_matvec_stats_parallel(
+                self.model.source(),
+                &mut self.planner,
+                self.mvp.buffers(),
+                &MatVecEndpoint,
+                &meta,
+                x,
+                self.threads,
+            )
+        } else {
+            self.mvp
+                .run_matvec_one(&mut self.planner, self.model.arc(), &meta, x)
+        }
+        .map_err(InferenceError::from)?;
         self.counters.add_matvec_from(&stats, self.cached);
         Ok(out)
     }
@@ -330,10 +346,21 @@ impl LlamaRuntime {
         inputs: &[&[f32]],
     ) -> Result<Vec<Vec<f32>>, InferenceError> {
         let meta = self.model.tensor_meta(name)?;
-        let (outs, stats) = self
-            .mvp
-            .run_matvec_batch(&mut self.planner, self.model.arc(), &meta, inputs)
-            .map_err(InferenceError::from)?;
+        let (outs, stats) = if self.legacy_exec {
+            run_matvec_batch_stats_parallel(
+                self.model.source(),
+                &mut self.planner,
+                self.mvp.buffers(),
+                &MatVecEndpoint,
+                &meta,
+                inputs,
+                self.threads,
+            )
+        } else {
+            self.mvp
+                .run_matvec_batch(&mut self.planner, self.model.arc(), &meta, inputs)
+        }
+        .map_err(InferenceError::from)?;
         self.counters.add_matvec_from(&stats, self.cached);
         Ok(outs)
     }

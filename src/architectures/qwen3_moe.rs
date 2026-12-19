@@ -9,8 +9,10 @@
 //! experts are the part worth streaming from storage.
 
 use crate::accounting::{MemoryReport, PerfCounters};
-use crate::buffer_pool::BufferPool;
-use crate::executor::{MatVecGroup, MatVecPool, SliceError};
+use crate::executor::{
+    run_matvec_batch_stats_parallel, run_matvec_groups_stats_parallel, run_matvec_stats_parallel,
+    MatVecEndpoint, MatVecGroup, MatVecPool, SliceError,
+};
 use crate::gguf::{Gguf, TensorType};
 use crate::math;
 use crate::planner::{DType, Planner, TensorMeta};
@@ -238,6 +240,9 @@ pub struct Qwen3MoeRuntime {
     metadata_bytes: u64,
     pub threads: usize,
     pub cached: bool,
+    /// `STRATUM_LEGACY_EXEC=1`: run matvecs through the spawn-per-call
+    /// path instead of the persistent pool, for side-by-side comparison.
+    legacy_exec: bool,
     pub counters: PerfCounters,
 }
 
@@ -434,6 +439,7 @@ impl Qwen3MoeRuntime {
             })
             .collect();
         let tile_bytes = 4 * 1024 * 1024;
+        let legacy_exec = std::env::var_os("STRATUM_LEGACY_EXEC").is_some();
         Ok(Self {
             pinned,
             streamed,
@@ -442,9 +448,10 @@ impl Qwen3MoeRuntime {
             pinned_slabs,
             total_slabs,
             expert_hits: vec![vec![0u64; cfg.experts]; cfg.layers],
+            legacy_exec,
             tokenizer,
             cfg,
-            mvp: MatVecPool::new(threads.max(1), tile_bytes)
+            mvp: MatVecPool::with_mode(threads.max(1), tile_bytes, legacy_exec)
                 .map_err(|e| InferenceError::Unsupported(format!("buffer pool: {e}")))?,
             planner: Planner::new(tile_bytes as u64),
             kv_cache,
@@ -608,9 +615,20 @@ impl Qwen3MoeRuntime {
         x: &[f32],
         pinned: bool,
     ) -> Result<Vec<f32>, InferenceError> {
-        let (out, stats) = mvp
-            .run_matvec_one(planner, source.arc(), meta, x)
-            .map_err(InferenceError::from)?;
+        let (out, stats) = if mvp.legacy_exec() {
+            run_matvec_stats_parallel(
+                source.source(),
+                planner,
+                mvp.buffers(),
+                &MatVecEndpoint,
+                meta,
+                x,
+                mvp.threads(),
+            )
+        } else {
+            mvp.run_matvec_one(planner, source.arc(), meta, x)
+        }
+        .map_err(InferenceError::from)?;
         counters.add_matvec_from(&stats, pinned);
         Ok(out)
     }
@@ -623,9 +641,19 @@ impl Qwen3MoeRuntime {
         groups: &[MatVecGroup],
         pinned: bool,
     ) -> Result<Vec<Vec<Vec<f32>>>, InferenceError> {
-        let (outs, stats) = mvp
-            .run_matvec_groups(planner, source.arc(), groups)
-            .map_err(InferenceError::from)?;
+        let (outs, stats) = if mvp.legacy_exec() {
+            run_matvec_groups_stats_parallel(
+                source.source(),
+                planner,
+                mvp.buffers(),
+                &MatVecEndpoint,
+                groups,
+                mvp.threads(),
+            )
+        } else {
+            mvp.run_matvec_groups(planner, source.arc(), groups)
+        }
+        .map_err(InferenceError::from)?;
         counters.add_matvec_from(&stats, pinned);
         Ok(outs)
     }
@@ -639,9 +667,20 @@ impl Qwen3MoeRuntime {
         inputs: &[&[f32]],
         pinned: bool,
     ) -> Result<Vec<Vec<f32>>, InferenceError> {
-        let (outs, stats) = mvp
-            .run_matvec_batch(planner, source.arc(), meta, inputs)
-            .map_err(InferenceError::from)?;
+        let (outs, stats) = if mvp.legacy_exec() {
+            run_matvec_batch_stats_parallel(
+                source.source(),
+                planner,
+                mvp.buffers(),
+                &MatVecEndpoint,
+                meta,
+                inputs,
+                mvp.threads(),
+            )
+        } else {
+            mvp.run_matvec_batch(planner, source.arc(), meta, inputs)
+        }
+        .map_err(InferenceError::from)?;
         counters.add_matvec_from(&stats, pinned);
         Ok(outs)
     }

@@ -637,6 +637,7 @@ struct PoolReply {
 /// does, so the declared memory bound is unchanged.
 pub struct MatVecPool {
     threads: usize,
+    legacy_exec: bool,
     buffers: std::sync::Arc<BufferPool>,
     job_tx: Option<std::sync::mpsc::Sender<PoolJob>>,
     handles: Vec<std::thread::JoinHandle<()>>,
@@ -646,6 +647,17 @@ impl MatVecPool {
     /// Spawn `threads` workers sharing one `BufferPool` of
     /// `threads * 2` slots of `tile_bytes` each.
     pub fn new(threads: usize, tile_bytes: usize) -> Result<Self, crate::buffer_pool::PoolError> {
+        Self::with_mode(threads, tile_bytes, false)
+    }
+
+    /// A pool that can route matvecs through the legacy spawn-per-call
+    /// path instead of its workers (`STRATUM_LEGACY_EXEC=1`), for
+    /// side-by-side measurement on one binary.
+    pub fn with_mode(
+        threads: usize,
+        tile_bytes: usize,
+        legacy_exec: bool,
+    ) -> Result<Self, crate::buffer_pool::PoolError> {
         let threads = threads.max(1);
         let buffers = std::sync::Arc::new(BufferPool::new(threads.max(2) * 2, tile_bytes)?);
         let (job_tx, job_rx) = std::sync::mpsc::channel::<PoolJob>();
@@ -686,6 +698,7 @@ impl MatVecPool {
         }
         Ok(Self {
             threads,
+            legacy_exec,
             buffers,
             job_tx: Some(job_tx),
             handles,
@@ -695,6 +708,11 @@ impl MatVecPool {
     /// Worker count, for planning.
     pub fn threads(&self) -> usize {
         self.threads
+    }
+
+    /// True when matvecs should use the legacy spawn-per-call path.
+    pub fn legacy_exec(&self) -> bool {
+        self.legacy_exec
     }
 
     /// The shared buffer pool: counters and the declared memory bound.
