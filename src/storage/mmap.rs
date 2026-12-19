@@ -50,6 +50,16 @@ impl MmapWeightSource {
         if ptr == libc::MAP_FAILED {
             return Err(io::Error::last_os_error());
         }
+        // Transparent huge pages for the weight mapping: a token streams
+        // gigabytes of pinned weights, and 2 MiB pages cut the TLB misses
+        // that walk costs by orders of magnitude. Best effort only.
+        unsafe {
+            libc::madvise(
+                ptr as *mut libc::c_void,
+                len as usize,
+                libc::MADV_HUGEPAGE,
+            );
+        }
         Ok(Self {
             file,
             ptr: ptr as *mut u8,
