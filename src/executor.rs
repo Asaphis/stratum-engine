@@ -597,6 +597,399 @@ pub fn run_matvec_groups_stats_parallel(
     Ok((acc, stats))
 }
 
+
+/// One group's data as the persistent workers see it: owned tensor
+/// metadata and inputs shared by `Arc`, so a job is `'static` without
+/// copying activations per tile.
+struct OwnedGroup {
+    tensor: TensorMeta,
+    inputs: Vec<std::sync::Arc<[f32]>>,
+}
+
+struct PoolJob {
+    chunk_idx: usize,
+    chunk: Vec<(usize, crate::planner::Tile)>,
+    zero_copy: bool,
+    pipelined: bool,
+    source: std::sync::Arc<dyn WeightSource>,
+    groups: std::sync::Arc<[OwnedGroup]>,
+    ops: std::sync::Arc<[PlannedOp]>,
+    reply: std::sync::mpsc::Sender<Result<PoolReply, SliceError>>,
+}
+
+struct PoolReply {
+    chunk_idx: usize,
+    locals: Vec<Vec<Vec<f32>>>,
+    stats: MatVecStats,
+}
+
+/// Persistent matvec workers: `threads` threads that live for the runtime's
+/// whole lifetime and pull per-call chunks off a shared queue, so a call
+/// costs planning plus chunk dispatch instead of a fresh spawn, plan, and
+/// allocation storm per matvec. Decode issues hundreds of small matvec
+/// calls per token; measured on this design, spawn-per-call left workers
+/// idle a third of the wall clock.
+///
+/// The workers always compute with [`MatVecEndpoint`], the production
+/// endpoint; the legacy spawn-per-call functions above remain for custom
+/// endpoints and tests. Streamed tiles lease from one shared
+/// [`BufferPool`] with two slots per worker, exactly as the legacy path
+/// does, so the declared memory bound is unchanged.
+pub struct MatVecPool {
+    threads: usize,
+    buffers: std::sync::Arc<BufferPool>,
+    job_tx: Option<std::sync::mpsc::Sender<PoolJob>>,
+    handles: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl MatVecPool {
+    /// Spawn `threads` workers sharing one `BufferPool` of
+    /// `threads * 2` slots of `tile_bytes` each.
+    pub fn new(threads: usize, tile_bytes: usize) -> Result<Self, crate::buffer_pool::PoolError> {
+        let threads = threads.max(1);
+        let buffers = std::sync::Arc::new(BufferPool::new(threads.max(2) * 2, tile_bytes)?);
+        let (job_tx, job_rx) = std::sync::mpsc::channel::<PoolJob>();
+        let job_rx = std::sync::Arc::new(std::sync::Mutex::new(job_rx));
+        let mut handles = Vec::with_capacity(threads);
+        for _ in 0..threads {
+            let rx = job_rx.clone();
+            let buffers = buffers.clone();
+            handles.push(std::thread::spawn(move || loop {
+                let job = {
+                    let guard = match rx.lock() {
+                        Ok(g) => g,
+                        Err(_) => break,
+                    };
+                    match guard.recv() {
+                        Ok(job) => job,
+                        Err(_) => break,
+                    }
+                };
+                let result = process_chunk(
+                    &*job.source,
+                    &job.groups,
+                    &job.ops,
+                    &job.chunk,
+                    job.zero_copy,
+                    job.pipelined,
+                    &buffers,
+                )
+                .map(|(locals, stats)| PoolReply {
+                    chunk_idx: job.chunk_idx,
+                    locals,
+                    stats,
+                });
+                if job.reply.send(result).is_err() {
+                    break;
+                }
+            }));
+        }
+        Ok(Self {
+            threads,
+            buffers,
+            job_tx: Some(job_tx),
+            handles,
+        })
+    }
+
+    /// Worker count, for planning.
+    pub fn threads(&self) -> usize {
+        self.threads
+    }
+
+    /// The shared buffer pool: counters and the declared memory bound.
+    pub fn buffers(&self) -> &BufferPool {
+        &self.buffers
+    }
+}
+
+impl Drop for MatVecPool {
+    fn drop(&mut self) {
+        // Release the workers first: joining while the job sender is
+        // alive would block forever on their recv.
+        drop(self.job_tx.take());
+        self.handles.drain(..).for_each(|handle| {
+            let _ = handle.join();
+        });
+    }
+}
+
+/// One worker's worth of tiles, on the persistent pool: the three execution
+/// paths (zero-copy views, sequential reads, pipelined reads) are the
+/// legacy runner's, applied to owned job data.
+fn process_chunk(
+    source: &dyn WeightSource,
+    groups: &[OwnedGroup],
+    ops: &[PlannedOp],
+    chunk: &[(usize, crate::planner::Tile)],
+    zero_copy: bool,
+    pipelined: bool,
+    pool: &BufferPool,
+) -> Result<(Vec<Vec<Vec<f32>>>, MatVecStats), SliceError> {
+    let endpoint = MatVecEndpoint;
+    let mut locals: Vec<Vec<Vec<f32>>> = groups
+        .iter()
+        .enumerate()
+        .map(|(gi, g)| vec![vec![0f32; ops[gi].output_elements as usize]; g.inputs.len()])
+        .collect();
+    let mut stats = MatVecStats::default();
+    if chunk.is_empty() {
+        return Ok((locals, stats));
+    }
+
+    if zero_copy {
+        for (gi, tile) in chunk {
+            let len = tile.range.len as usize;
+            let bytes = source
+                .view(tile.range.offset, len as u64)
+                .ok_or_else(|| {
+                    SliceError::Storage(StorageError::Unavailable(
+                        "mmap view past the end of the source".into(),
+                    ))
+                })?;
+            let t_compute = std::time::Instant::now();
+            for (j, input) in groups[*gi].inputs.iter().enumerate() {
+                endpoint.execute(&ops[*gi], tile, bytes, input, &mut locals[*gi][j])?;
+            }
+            stats.compute_us += t_compute.elapsed().as_micros() as u64;
+        }
+        return Ok((locals, stats));
+    }
+
+    if chunk.len() == 1 || !pipelined {
+        for (gi, tile) in chunk {
+            let mut lease = pool.acquire();
+            let len = tile.range.len as usize;
+            let t_read = std::time::Instant::now();
+            source.read_exact_at(tile.range.offset, lease.as_mut_slice(len))?;
+            stats.storage_us += t_read.elapsed().as_micros() as u64;
+            let t_compute = std::time::Instant::now();
+            for (j, input) in groups[*gi].inputs.iter().enumerate() {
+                endpoint.execute(&ops[*gi], tile, lease.as_slice(len), input, &mut locals[*gi][j])?;
+            }
+            stats.compute_us += t_compute.elapsed().as_micros() as u64;
+        }
+        return Ok((locals, stats));
+    }
+
+    // Pipelined: a reader thread fills the next tile's slot while this
+    // worker computes the current one.
+    let (job_tx, job_rx) = std::sync::mpsc::channel::<(u64, usize, Lease)>();
+    let (fill_tx, fill_rx) = std::sync::mpsc::channel::<(Lease, Result<u64, SliceError>)>();
+    let source_for_reader = source;
+    std::thread::scope(|scope| {
+        let reader_source = &source_for_reader;
+        scope.spawn(move || {
+            for (offset, len, mut lease) in job_rx {
+                let t_read = std::time::Instant::now();
+                let res = reader_source
+                    .read_exact_at(offset, lease.as_mut_slice(len))
+                    .map(|_| t_read.elapsed().as_micros() as u64)
+                    .map_err(SliceError::Storage);
+                if fill_tx.send((lease, res)).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let outcome: Result<(), SliceError> = (|| {
+            let mut cur: Option<Lease> = None;
+            let mut in_flight = false;
+            for (i, (gi, tile)) in chunk.iter().enumerate() {
+                let len = tile.range.len as usize;
+                if in_flight {
+                    let (lease, res) = fill_rx.recv().map_err(|_| {
+                        SliceError::Storage(StorageError::Unavailable(
+                            "tile reader exited unexpectedly".into(),
+                        ))
+                    })?;
+                    stats.storage_us += res?;
+                    cur = Some(lease);
+                    in_flight = false;
+                } else {
+                    let mut lease = pool.acquire();
+                    let t_read = std::time::Instant::now();
+                    source.read_exact_at(tile.range.offset, lease.as_mut_slice(len))?;
+                    stats.storage_us += t_read.elapsed().as_micros() as u64;
+                    cur = Some(lease);
+                }
+                if i + 1 < chunk.len() {
+                    if let Some(lease) = pool.try_acquire() {
+                        let next = &chunk[i + 1].1;
+                        job_tx
+                            .send((next.range.offset, next.range.len as usize, lease))
+                            .map_err(|_| {
+                                SliceError::Storage(StorageError::Unavailable(
+                                    "tile reader exited unexpectedly".into(),
+                                ))
+                            })?;
+                        in_flight = true;
+                    }
+                }
+                let lease = cur.as_ref().expect("current tile is filled");
+                let t_compute = std::time::Instant::now();
+                for (j, input) in groups[*gi].inputs.iter().enumerate() {
+                    endpoint.execute(&ops[*gi], tile, lease.as_slice(len), input, &mut locals[*gi][j])?;
+                }
+                stats.compute_us += t_compute.elapsed().as_micros() as u64;
+                cur = None;
+            }
+            Ok(())
+        })();
+
+        drop(job_tx);
+        outcome?;
+        Ok(())
+    })
+    .map(|()| (locals, stats))
+}
+
+impl MatVecPool {
+    /// The grouped matvec on the persistent workers: same splitting and
+    /// merge discipline as [`run_matvec_groups_stats_parallel`], minus the
+    /// per-call spawn and allocation storm.
+    pub fn run_matvec_groups(
+        &self,
+        planner: &mut Planner,
+        source: std::sync::Arc<dyn WeightSource>,
+        groups: &[MatVecGroup<'_>],
+    ) -> Result<(Vec<Vec<Vec<f32>>>, MatVecStats), SliceError> {
+        let threads = self.threads;
+        let source_len = source.len()?;
+        let mut ops: Vec<PlannedOp> = Vec::with_capacity(groups.len());
+        for group in groups {
+            ops.push(planner.plan_matvec_for_threads(&group.tensor, source_len, threads)?);
+        }
+        let out_elements: Vec<usize> = ops
+            .iter()
+            .map(|op| op.output_elements as usize)
+            .collect();
+        let mut work: Vec<(usize, crate::planner::Tile)> = Vec::new();
+        for (gi, op) in ops.iter().enumerate() {
+            for tile in &op.tiles {
+                work.push((gi, *tile));
+            }
+        }
+        let mut stats = MatVecStats {
+            tiles: work.len() as u64,
+            ..MatVecStats::default()
+        };
+        let mut acc: Vec<Vec<Vec<f32>>> = groups
+            .iter()
+            .enumerate()
+            .map(|(gi, g)| vec![vec![0f32; out_elements[gi]]; g.inputs.len()])
+            .collect();
+        if work.is_empty() {
+            stats.bytes_read = 0;
+            return Ok((acc, stats));
+        }
+
+        let owned: Vec<OwnedGroup> = groups
+            .iter()
+            .map(|g| OwnedGroup {
+                tensor: g.tensor.clone(),
+                inputs: g
+                    .inputs
+                    .iter()
+                    .map(|input| std::sync::Arc::from(input.to_vec()))
+                    .collect(),
+            })
+            .collect();
+        let groups_arc: std::sync::Arc<[OwnedGroup]> = owned.into();
+        stats.bytes_read = ops
+            .iter()
+            .flat_map(|op| op.tiles.iter().map(|t| t.range.len))
+            .sum();
+        let ops_arc: std::sync::Arc<[PlannedOp]> = ops.into();
+        let zero_copy = source.supports_views();
+        let pipelined = self.buffers.slot_count() >= self.threads * 2;
+
+        let workers = threads.min(work.len());
+        let chunk_len = work.len().div_ceil(workers);
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        let mut sent = 0usize;
+        for (chunk_idx, chunk) in work.chunks(chunk_len).enumerate() {
+            let job = PoolJob {
+                chunk_idx,
+                chunk: chunk.to_vec(),
+                zero_copy,
+                pipelined,
+                source: source.clone(),
+                groups: groups_arc.clone(),
+                ops: ops_arc.clone(),
+                reply: reply_tx.clone(),
+            };
+            let job_tx = self.job_tx.as_ref().ok_or_else(|| {
+                SliceError::Storage(StorageError::Unavailable(
+                    "matvec workers have shut down".into(),
+                ))
+            })?;
+            if job_tx.send(job).is_err() {
+                return Err(SliceError::Storage(StorageError::Unavailable(
+                    "matvec workers have shut down".into(),
+                )));
+            }
+            sent += 1;
+        }
+        drop(reply_tx);
+
+        let mut replies: Vec<Option<PoolReply>> = (0..sent).map(|_| None).collect();
+        for _ in 0..sent {
+            let reply = reply_rx.recv().map_err(|_| {
+                SliceError::Storage(StorageError::Unavailable(
+                    "matvec workers have shut down".into(),
+                ))
+            })??;
+            let idx = reply.chunk_idx;
+            replies[idx] = Some(reply);
+        }
+        for reply in replies.into_iter().flatten() {
+            stats.storage_us += reply.stats.storage_us;
+            stats.compute_us += reply.stats.compute_us;
+            for (group_acc, group_locals) in acc.iter_mut().zip(reply.locals.iter()) {
+                for (a, local) in group_acc.iter_mut().zip(group_locals.iter()) {
+                    for (x, l) in a.iter_mut().zip(local.iter()) {
+                        *x += l;
+                    }
+                }
+            }
+        }
+        Ok((acc, stats))
+    }
+
+    /// One tensor against several inputs on the persistent workers.
+    pub fn run_matvec_batch(
+        &self,
+        planner: &mut Planner,
+        source: std::sync::Arc<dyn WeightSource>,
+        tensor: &TensorMeta,
+        inputs: &[&[f32]],
+    ) -> Result<(Vec<Vec<f32>>, MatVecStats), SliceError> {
+        let group = MatVecGroup {
+            tensor: tensor.clone(),
+            inputs: inputs.to_vec(),
+        };
+        let (mut outs, stats) =
+            self.run_matvec_groups(planner, source, std::slice::from_ref(&group))?;
+        let out = std::mem::take(&mut outs[0]);
+        Ok((out, stats))
+    }
+
+    /// One tensor against one input on the persistent workers.
+    pub fn run_matvec_one(
+        &self,
+        planner: &mut Planner,
+        source: std::sync::Arc<dyn WeightSource>,
+        tensor: &TensorMeta,
+        input: &[f32],
+    ) -> Result<(Vec<f32>, MatVecStats), SliceError> {
+        let (mut outs, stats) =
+            self.run_matvec_batch(planner, source, tensor, std::slice::from_ref(&input))?;
+        let out = std::mem::take(&mut outs[0]);
+        Ok((out, stats))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1084,5 +1477,93 @@ mod tests {
             assert!((a - b).abs() < 1e-2, "{a} vs {b}");
         }
         assert_eq!(pool.counters().live_leases, 0);
+    }
+}
+
+#[cfg(test)]
+mod pool_tests {
+    use super::*;
+    use crate::planner::{DType, TensorMeta};
+    use crate::storage::file::FileWeightSource;
+
+    fn f32_source(rows: u64, cols: u64) -> (std::sync::Arc<dyn WeightSource>, std::path::PathBuf, TensorMeta) {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("stratum-mvp-{}-{}.bin", std::process::id(), rows));
+        let total = (rows * cols * 4) as usize;
+        let bytes: Vec<u8> = (0..total)
+            .map(|i| (((i / 4) % 97) as f32 - 48.0).to_le_bytes()[i % 4])
+            .collect();
+        std::fs::write(&path, &bytes).unwrap();
+        let source: std::sync::Arc<dyn WeightSource> =
+            std::sync::Arc::new(FileWeightSource::open_cached(&path).unwrap());
+        let meta = TensorMeta {
+            name: "t".into(),
+            offset: 0,
+            rows,
+            cols,
+            dtype: DType::F32,
+        };
+        (source, path, meta)
+    }
+
+    #[test]
+    fn pool_matvec_matches_sequential_and_reuses_workers() {
+        let (source, path, meta) = f32_source(512, 2048);
+        let x: Vec<f32> = (0..2048).map(|i| (i % 9) as f32 * 0.02).collect();
+        let mvp = MatVecPool::new(4, 4 << 20).unwrap();
+        let mut planner = Planner::new(4 << 20);
+        let (pooled, _) = mvp
+            .run_matvec_one(&mut planner, source.clone(), &meta, &x)
+            .unwrap();
+        let (again, _) = mvp
+            .run_matvec_one(&mut planner, source.clone(), &meta, &x)
+            .unwrap();
+        assert_eq!(pooled, again, "pool is deterministic across calls");
+        let legacy = run_matvec_stats_parallel(
+            &*source,
+            &mut planner,
+            &crate::buffer_pool::BufferPool::new(8, 4 << 20).unwrap(),
+            &MatVecEndpoint,
+            &meta,
+            &x,
+            4,
+        )
+        .unwrap()
+        .0;
+        assert_eq!(pooled, legacy, "pool path equals the legacy path");
+        let batch: Vec<&[f32]> = vec![&x, &x];
+        let (outs, stats) = mvp
+            .run_matvec_batch(&mut planner, source.clone(), &meta, &batch)
+            .unwrap();
+        assert_eq!(outs.len(), 2);
+        assert_eq!(outs[0], pooled);
+        assert!(stats.bytes_read > 0);
+        drop(mvp);
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn pool_grouped_calls_split_across_workers() {
+        let (source, path, meta) = f32_source(256, 2048);
+        let x: Vec<f32> = (0..2048).map(|i| (i % 5) as f32 * 0.01).collect();
+        let mvp = MatVecPool::new(4, 4 << 20).unwrap();
+        let mut planner = Planner::new(4 << 20);
+        let groups: Vec<MatVecGroup> = (0..8)
+            .map(|i| {
+                let mut t = meta.clone();
+                t.name = format!("g{i}");
+                t.offset = 0;
+                MatVecGroup {
+                    tensor: t,
+                    inputs: vec![&x],
+                }
+            })
+            .collect();
+        let (outs, stats) = mvp.run_matvec_groups(&mut planner, source.clone(), &groups).unwrap();
+        assert_eq!(outs.len(), 8);
+        assert!(outs.iter().all(|o| o[0].len() == 256));
+        assert!(stats.tiles >= 8);
+        drop(mvp);
+        std::fs::remove_file(&path).ok();
     }
 }

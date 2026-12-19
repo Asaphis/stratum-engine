@@ -424,6 +424,15 @@ fn cmd_infer(args: &[String]) -> ExitCode {
             }
         }
     }
+    if std::env::var_os("STRATUM_PHASE_STATS").is_some() {
+        let (attn, moe, glue) = rt.phase_stats();
+        eprintln!(
+            "phase attn {:.1} ms, moe {:.1} ms, glue {:.1} ms",
+            attn as f64 / 1000.0,
+            moe as f64 / 1000.0,
+            glue as f64 / 1000.0
+        );
+    }
     ExitCode::SUCCESS
 }
 

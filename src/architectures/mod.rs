@@ -79,6 +79,15 @@ impl AnyRuntime {
         }
     }
 
+    /// Decode-phase wall-clock split (attention, MoE, glue), for
+    /// `STRATUM_PHASE_STATS=1`.
+    pub fn phase_stats(&self) -> (u64, u64, u64) {
+        match self {
+            Self::Llama(_) => (0, 0, 0),
+            Self::Qwen3Moe(rt) => qwen3_moe::phase_stats(),
+        }
+    }
+
     /// One-line description of the model geometry, for command banners.
     pub fn model_summary(&self) -> String {
         match self {

@@ -8,9 +8,8 @@
 //! allocation, bounded by the model's context length.
 
 use crate::accounting::{MemoryReport, PerfCounters};
-use crate::buffer_pool::BufferPool;
 use crate::executor::{
-    run_matvec_batch_stats_parallel, run_matvec_stats_parallel, MatVecEndpoint, SliceError,
+    MatVecPool, SliceError,
 };
 use crate::gguf::Gguf;
 use crate::math;
@@ -169,7 +168,7 @@ pub struct LlamaRuntime {
     model: GgufModelSource,
     pub tokenizer: Tokenizer,
     pub cfg: LlamaConfig,
-    pool: BufferPool,
+    mvp: MatVecPool,
     planner: Planner,
     /// Per layer: key and value slots, each `pos * kv_dim` f32, allocated
     /// once at open to the effective context length.
@@ -265,7 +264,7 @@ impl LlamaRuntime {
             cfg,
             // One slot per worker so parallel tile reads never contend; the
             // declared bound stays `slots * 4 MiB`, constant as the model grows.
-            pool: BufferPool::new(threads.max(2) * 2, tile_bytes)
+            mvp: MatVecPool::new(threads.max(1), tile_bytes)
                 .map_err(|e| InferenceError::Unsupported(format!("buffer pool: {e}")))?,
             planner: Planner::new(tile_bytes as u64),
             kv_cache,
@@ -289,14 +288,14 @@ impl LlamaRuntime {
 
     /// A snapshot of the weight pool's counters.
     pub fn pool_counters(&self) -> crate::buffer_pool::PoolCounters {
-        self.pool.counters()
+        self.mvp.buffers().counters()
     }
 
     /// The runtime's declared memory budget, by category.
     pub fn memory_report(&self) -> MemoryReport {
         let kv_dim = self.cfg.kv_dim();
         MemoryReport {
-            weight_pool_bytes: self.pool.declared_bytes(),
+            weight_pool_bytes: self.mvp.buffers().declared_bytes(),
             kv_state_bytes: (self.cfg.layers * self.kv_context * kv_dim * 2 * 4) as u64,
             activation_bytes: self.activation_bytes(),
             metadata_bytes: self.metadata_bytes,
@@ -317,16 +316,10 @@ impl LlamaRuntime {
 
     fn matvec(&mut self, name: &str, x: &[f32]) -> Result<Vec<f32>, InferenceError> {
         let meta = self.model.tensor_meta(name)?;
-        let (out, stats) = run_matvec_stats_parallel(
-            self.model.source(),
-            &mut self.planner,
-            &self.pool,
-            &MatVecEndpoint,
-            &meta,
-            x,
-            self.threads,
-        )
-        .map_err(InferenceError::from)?;
+        let (out, stats) = self
+            .mvp
+            .run_matvec_one(&mut self.planner, self.model.arc(), &meta, x)
+            .map_err(InferenceError::from)?;
         self.counters.add_matvec_from(&stats, self.cached);
         Ok(out)
     }
@@ -337,16 +330,10 @@ impl LlamaRuntime {
         inputs: &[&[f32]],
     ) -> Result<Vec<Vec<f32>>, InferenceError> {
         let meta = self.model.tensor_meta(name)?;
-        let (outs, stats) = run_matvec_batch_stats_parallel(
-            self.model.source(),
-            &mut self.planner,
-            &self.pool,
-            &MatVecEndpoint,
-            &meta,
-            inputs,
-            self.threads,
-        )
-        .map_err(InferenceError::from)?;
+        let (outs, stats) = self
+            .mvp
+            .run_matvec_batch(&mut self.planner, self.model.arc(), &meta, inputs)
+            .map_err(InferenceError::from)?;
         self.counters.add_matvec_from(&stats, self.cached);
         Ok(outs)
     }

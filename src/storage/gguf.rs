@@ -48,7 +48,7 @@ impl std::error::Error for AdapterError {}
 /// only ever read through the [`WeightSource`] this exposes.
 pub struct GgufModelSource {
     gguf: Gguf,
-    source: Box<dyn super::WeightSource>,
+    source: std::sync::Arc<dyn super::WeightSource>,
 }
 
 impl GgufModelSource {
@@ -56,7 +56,7 @@ impl GgufModelSource {
     pub fn open(path: &Path) -> std::io::Result<Self> {
         Ok(Self {
             gguf: Gguf::open(path)?,
-            source: Box::new(FileWeightSource::open(path)?),
+            source: std::sync::Arc::new(FileWeightSource::open(path)?),
         })
     }
 
@@ -64,7 +64,7 @@ impl GgufModelSource {
     pub fn open_cached(path: &Path) -> std::io::Result<Self> {
         Ok(Self {
             gguf: Gguf::open(path)?,
-            source: Box::new(FileWeightSource::open_cached(path)?),
+            source: std::sync::Arc::new(FileWeightSource::open_cached(path)?),
         })
     }
 
@@ -74,13 +74,18 @@ impl GgufModelSource {
     pub fn open_mmap(path: &Path) -> std::io::Result<Self> {
         Ok(Self {
             gguf: Gguf::open(path)?,
-            source: Box::new(super::mmap::MmapWeightSource::open(path)?),
+            source: std::sync::Arc::new(super::mmap::MmapWeightSource::open(path)?),
         })
     }
 
     /// The backing source every planned read goes through.
     pub fn source(&self) -> &dyn super::WeightSource {
         &*self.source
+    }
+
+    /// The weight source shared by `Arc`, for the persistent worker pool.
+    pub fn arc(&self) -> std::sync::Arc<dyn super::WeightSource> {
+        std::sync::Arc::clone(&self.source)
     }
 
     /// Ask the kernel to start fetching a range into its cache in the

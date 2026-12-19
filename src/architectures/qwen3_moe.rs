@@ -10,10 +10,7 @@
 
 use crate::accounting::{MemoryReport, PerfCounters};
 use crate::buffer_pool::BufferPool;
-use crate::executor::{
-    run_matvec_batch_stats_parallel, run_matvec_groups_stats_parallel, run_matvec_stats_parallel,
-    MatVecEndpoint, MatVecGroup, SliceError,
-};
+use crate::executor::{MatVecGroup, MatVecPool, SliceError};
 use crate::gguf::{Gguf, TensorType};
 use crate::math;
 use crate::planner::{DType, Planner, TensorMeta};
@@ -202,6 +199,21 @@ fn silu(x: f32) -> f32 {
 /// always-active weights (read every token), then with expert slabs in
 /// file order, which is where the per-token reads actually shrink: an
 /// expert that is pinned costs RAM, one that is not costs storage.
+static PHASE_ATTN_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PHASE_MOE_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PHASE_GLUE_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Decode-phase wall-clock split, for `STRATUM_PHASE_STATS=1`: attention
+/// (norm, QKV, heads, output projection), the MoE block, and everything
+/// between. Debug aid; not part of the engine contract.
+pub fn phase_stats() -> (u64, u64, u64) {
+    (
+        PHASE_ATTN_US.load(std::sync::atomic::Ordering::Relaxed),
+        PHASE_MOE_US.load(std::sync::atomic::Ordering::Relaxed),
+        PHASE_GLUE_US.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
 pub struct Qwen3MoeRuntime {
     pinned: GgufModelSource,
     streamed: GgufModelSource,
@@ -219,7 +231,7 @@ pub struct Qwen3MoeRuntime {
     expert_hits: Vec<Vec<u64>>,
     pub tokenizer: Tokenizer,
     pub cfg: Qwen3MoeConfig,
-    pool: BufferPool,
+    mvp: MatVecPool,
     planner: Planner,
     kv_cache: Vec<KvLayer>,
     kv_context: usize,
@@ -432,7 +444,7 @@ impl Qwen3MoeRuntime {
             expert_hits: vec![vec![0u64; cfg.experts]; cfg.layers],
             tokenizer,
             cfg,
-            pool: BufferPool::new(threads.max(2) * 2, tile_bytes)
+            mvp: MatVecPool::new(threads.max(1), tile_bytes)
                 .map_err(|e| InferenceError::Unsupported(format!("buffer pool: {e}")))?,
             planner: Planner::new(tile_bytes as u64),
             kv_cache,
@@ -527,14 +539,14 @@ impl Qwen3MoeRuntime {
 
     /// A snapshot of the weight pool's counters.
     pub fn pool_counters(&self) -> crate::buffer_pool::PoolCounters {
-        self.pool.counters()
+        self.mvp.buffers().counters()
     }
 
     /// The runtime's declared memory budget, by category.
     pub fn memory_report(&self) -> MemoryReport {
         let kv_dim = self.cfg.kv_dim();
         MemoryReport {
-            weight_pool_bytes: self.pool.declared_bytes(),
+            weight_pool_bytes: self.mvp.buffers().declared_bytes(),
             kv_state_bytes: (self.cfg.layers * self.kv_context * kv_dim * 2 * 4) as u64,
             activation_bytes: self.activation_bytes(),
             metadata_bytes: self.metadata_bytes,
@@ -589,70 +601,47 @@ impl Qwen3MoeRuntime {
 
     fn matvec_on(
         planner: &mut Planner,
-        pool: &BufferPool,
+        mvp: &MatVecPool,
         counters: &mut PerfCounters,
         source: &GgufModelSource,
         meta: &TensorMeta,
         x: &[f32],
-        threads: usize,
         pinned: bool,
     ) -> Result<Vec<f32>, InferenceError> {
-        let (out, stats) = run_matvec_stats_parallel(
-            source.source(),
-            planner,
-            pool,
-            &MatVecEndpoint,
-            meta,
-            x,
-            threads,
-        )
-        .map_err(InferenceError::from)?;
+        let (out, stats) = mvp
+            .run_matvec_one(planner, source.arc(), meta, x)
+            .map_err(InferenceError::from)?;
         counters.add_matvec_from(&stats, pinned);
         Ok(out)
     }
 
     fn groups_matvec_on(
         planner: &mut Planner,
-        pool: &BufferPool,
+        mvp: &MatVecPool,
         counters: &mut PerfCounters,
         source: &GgufModelSource,
         groups: &[MatVecGroup],
-        threads: usize,
         pinned: bool,
     ) -> Result<Vec<Vec<Vec<f32>>>, InferenceError> {
-        let (outs, stats) = run_matvec_groups_stats_parallel(
-            source.source(),
-            planner,
-            pool,
-            &MatVecEndpoint,
-            groups,
-            threads,
-        )
-        .map_err(InferenceError::from)?;
+        let (outs, stats) = mvp
+            .run_matvec_groups(planner, source.arc(), groups)
+            .map_err(InferenceError::from)?;
         counters.add_matvec_from(&stats, pinned);
         Ok(outs)
     }
 
     fn matvec_on_batch(
         planner: &mut Planner,
-        pool: &BufferPool,
+        mvp: &MatVecPool,
         counters: &mut PerfCounters,
         source: &GgufModelSource,
         meta: &TensorMeta,
         inputs: &[&[f32]],
-        threads: usize,
         pinned: bool,
     ) -> Result<Vec<Vec<f32>>, InferenceError> {
-        let (outs, stats) = run_matvec_batch_stats_parallel(
-            source.source(),
-            planner,
-            pool,
-            &MatVecEndpoint,
-            meta,
-            inputs,
-            threads,
-        )
-        .map_err(InferenceError::from)?;
+        let (outs, stats) = mvp
+            .run_matvec_batch(planner, source.arc(), meta, inputs)
+            .map_err(InferenceError::from)?;
         counters.add_matvec_from(&stats, pinned);
         Ok(outs)
     }
@@ -666,12 +655,11 @@ impl Qwen3MoeRuntime {
             .map_err(InferenceError::from)?;
         Self::matvec_on(
             &mut self.planner,
-            &self.pool,
+            &self.mvp,
             &mut self.counters,
             &self.pinned,
             &meta,
             x,
-            self.threads,
             true,
         )
     }
@@ -689,12 +677,11 @@ impl Qwen3MoeRuntime {
             .map_err(InferenceError::from)?;
         Self::matvec_on_batch(
             &mut self.planner,
-            &self.pool,
+            &self.mvp,
             &mut self.counters,
             &self.pinned,
             &meta,
             inputs,
-            self.threads,
             true,
         )
     }
@@ -719,12 +706,11 @@ impl Qwen3MoeRuntime {
         };
         Self::matvec_on(
             &mut self.planner,
-            &self.pool,
+            &self.mvp,
             &mut self.counters,
             source,
             &meta,
             x,
-            self.threads,
             pinned,
         )
     }
@@ -765,11 +751,10 @@ impl Qwen3MoeRuntime {
             };
             let outs = Self::groups_matvec_on(
                 &mut self.planner,
-                &self.pool,
+                &self.mvp,
                 &mut self.counters,
                 source,
                 &groups,
-                self.threads,
                 *pinned,
             )?;
             for (i, out) in members.iter().copied().zip(outs.into_iter()) {
@@ -959,8 +944,13 @@ impl Qwen3MoeRuntime {
         let mut x = self.embedding(token)?;
         let kv_dim = cfg.kv_dim();
         let group = cfg.n_heads / cfg.n_kv_heads;
+        let phase = std::env::var_os("STRATUM_PHASE_STATS").is_some();
+        let t0 = std::time::Instant::now();
+        let mut attn_us = 0u64;
+        let mut moe_us = 0u64;
 
         for layer in 0..cfg.layers {
+            let t_attn = std::time::Instant::now();
             let mut h = x.clone();
             {
                 let w = self.vector(&format!("blk.{layer}.attn_norm.weight"))?;
@@ -1036,6 +1026,10 @@ impl Qwen3MoeRuntime {
             for (xi, ai) in x.iter_mut().zip(attn_out.iter()) {
                 *xi += ai;
             }
+            if phase {
+                attn_us += t_attn.elapsed().as_micros() as u64;
+            }
+            let t_moe = std::time::Instant::now();
 
             let mut h2 = x.clone();
             {
@@ -1053,6 +1047,15 @@ impl Qwen3MoeRuntime {
             for (xi, mi) in x.iter_mut().zip(moe[0].iter()) {
                 *xi += mi;
             }
+            if phase {
+                moe_us += t_moe.elapsed().as_micros() as u64;
+            }
+        }
+        if phase {
+            let total = t0.elapsed().as_micros() as u64;
+            PHASE_ATTN_US.fetch_add(attn_us, std::sync::atomic::Ordering::Relaxed);
+            PHASE_MOE_US.fetch_add(moe_us, std::sync::atomic::Ordering::Relaxed);
+            PHASE_GLUE_US.fetch_add(total - attn_us - moe_us, std::sync::atomic::Ordering::Relaxed);
         }
 
         let mut h = x;
