@@ -5,12 +5,25 @@
 //! read, so the design goal is to minimise bytes read per token and to keep
 //! compute and I/O overlapped so neither waits.
 
+mod architectures;
+mod accounting;
 mod bench;
+#[allow(dead_code)]
+mod buffer_pool;
 mod gguf;
 mod io;
 mod math;
+mod json;
 mod model;
+#[allow(dead_code)]
+mod planner;
+mod scheduler;
+mod server;
 mod pipeline;
+#[allow(dead_code)]
+mod executor;
+#[allow(dead_code)]
+mod storage;
 mod tier;
 mod tokenizer;
 
@@ -34,6 +47,14 @@ COMMANDS:
     layers   Show per-layer tensor layout, KV heads and attention pattern.
     stream   Stream every layer with a prefetching reader and report overlap.
     generate Run the forward pass and generate tokens from a prompt.
+    infer    Generate with the storage-to-compute runtime (planner, pool,
+             leased buffers, ranged weight reads) on a llama-family GGUF.
+    perf     Run `infer` and report the memory budget plus measured storage
+             and compute time, bytes per token, and decode speed.
+    chat     Interactive chat over the scheduler; /quit exits, /reset
+             clears the conversation.
+    serve    OpenAI-compatible HTTP API on the same scheduler:
+             POST /v1/chat/completions, GET /v1/models, GET /stats.
     tiers    Show how a RAM budget splits the model into pinned and streamed
              weights, and the resulting cost per token. Plans only.
 
@@ -42,7 +63,15 @@ OPTIONS:
     --block <n>   Read size in bytes, rounded to 4096 (default 8388608)
     --ram <n>     Bytes of weights to pin in RAM (default 0, stream all)
     --budget <n>  RAM budget in GiB for `tiers` (default 12)
-    --prompt <s>  Text to send to `generate` (default: Hello)
+    --prompt <s>  Text to send to `generate`/`infer` (default: Hello)
+    --tokens <n>  Reply token budget for `infer`/`perf`/`chat`/`serve`
+    --port <n>    Port for `serve` (default 8080, loopback only)
+    --ctx <n>     Cap the KV cache at n tokens (chat/serve/perf)
+    --threads <n> Parallel tile workers for the new runtime (default: cores
+                  capped at 8)
+    --cached      Read weights through the page cache instead of direct I/O.
+                  Faster once the model fits in RAM; skips the O_DIRECT
+                  discipline that protects larger-than-RAM models.
     --raw         `generate`: skip the chat template, encode the text as-is
 ";
 
@@ -61,6 +90,10 @@ fn main() -> ExitCode {
         "layers" => cmd_layers(&args[1..]),
         "stream" => cmd_stream(&args[1..]),
         "generate" => cmd_generate(&args[1..]),
+        "infer" => cmd_infer(&args[1..]),
+        "perf" => cmd_perf(&args[1..]),
+        "chat" => cmd_chat(&args[1..]),
+        "serve" => cmd_serve(&args[1..]),
         "tiers" => cmd_tiers(&args[1..]),
         other => {
             eprintln!("unknown command: {other}\n\n{USAGE}");
@@ -74,6 +107,25 @@ fn flag(args: &[String], name: &str, default: u64) -> u64 {
         .find(|w| w[0] == name)
         .and_then(|w| w[1].parse().ok())
         .unwrap_or(default)
+}
+
+fn has_flag(args: &[String], name: &str) -> bool {
+    args.iter().any(|a| a == name)
+}
+
+/// Open the storage-to-compute runtime with the flags the CLI commands share.
+fn open_runtime(
+    path: &PathBuf,
+    ctx: usize,
+    args: &[String],
+) -> Result<architectures::llama::LlamaRuntime, architectures::llama::InferenceError> {
+    let threads = flag(args, "--threads", 0) as usize;
+    let cached = has_flag(args, "--cached");
+    if ctx == 0 {
+        architectures::llama::LlamaRuntime::open_with(path, usize::MAX, threads, cached)
+    } else {
+        architectures::llama::LlamaRuntime::open_with(path, ctx, threads, cached)
+    }
 }
 
 fn cmd_bench(args: &[String]) -> ExitCode {
@@ -119,6 +171,239 @@ fn cmd_bench(args: &[String]) -> ExitCode {
 
 /// Stream every layer once with a prefetching reader and report overlap.
 /// This is the measurement that tells us whether the architecture holds.
+fn cmd_chat(args: &[String]) -> ExitCode {
+    let Some(path) = args.first() else {
+        eprintln!("chat needs a model path\n\n{USAGE}");
+        return ExitCode::from(2);
+    };
+    let max_tokens = flag(args, "--tokens", 64) as usize;
+    let ctx = flag(args, "--ctx", 0) as usize;
+    let rt = match open_runtime(&PathBuf::from(path), ctx, args) {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("model: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let sched = match scheduler::Scheduler::start(rt, 16) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("scheduler: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    println!("stratum chat — type a message; /reset clears, /quit exits");
+    let mut history: Vec<(String, String)> = Vec::new();
+    let stdin = std::io::stdin();
+    loop {
+        print!("you> ");
+        use std::io::Write;
+        let _ = std::io::stdout().flush();
+        let mut line = String::new();
+        if stdin.read_line(&mut line).unwrap_or(0) == 0 {
+            break;
+        }
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        match line {
+            "/quit" | "/exit" => break,
+            "/reset" => {
+                history.clear();
+                println!("(conversation cleared)");
+                continue;
+            }
+            _ => {}
+        }
+        history.push(("user".into(), line.to_string()));
+        let prompt = history
+            .iter()
+            .map(|(r, c)| format!("{r}: {c}"))
+            .chain(["assistant:".into()])
+            .collect::<Vec<_>>()
+            .join("\n");
+        let req = scheduler::Request {
+            prompt,
+            max_tokens,
+            cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+        let rx = match sched.submit(req) {
+            Ok(rx) => rx,
+            Err(e) => {
+                eprintln!("submit: {e}");
+                continue;
+            }
+        };
+        match rx.recv() {
+            Ok(Ok(reply)) => {
+                println!("stratum> {}", reply.text);
+                history.push(("assistant".into(), reply.text));
+            }
+            Ok(Err(e)) => eprintln!("generation failed: {e}"),
+            Err(_) => eprintln!("scheduler dropped the request"),
+        }
+    }
+    sched.shutdown();
+    ExitCode::SUCCESS
+}
+
+fn cmd_serve(args: &[String]) -> ExitCode {
+    let Some(path) = args.first() else {
+        eprintln!("serve needs a model path\n\n{USAGE}");
+        return ExitCode::from(2);
+    };
+    let port = flag(args, "--port", 8080);
+    let max_tokens = flag(args, "--tokens", 32) as usize;
+    let ctx = flag(args, "--ctx", 0) as usize;
+    let path = PathBuf::from(path);
+    let rt = match open_runtime(&path, ctx, args) {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("model: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let model_id = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string());
+    let sched = match scheduler::Scheduler::start(rt, 64) {
+        Ok(s) => std::sync::Arc::new(s),
+        Err(e) => {
+            eprintln!("scheduler: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let listener = match std::net::TcpListener::bind(("127.0.0.1", port as u16)) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("bind 127.0.0.1:{port}: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    println!("stratum serve: model {model_id}, reply budget {max_tokens} tokens");
+    println!("  POST http://127.0.0.1:{port}/v1/chat/completions");
+    println!("  GET  http://127.0.0.1:{port}/v1/models");
+    println!("  GET  http://127.0.0.1:{port}/stats");
+    server::Server::new(sched, model_id).serve(listener)
+}
+
+fn cmd_perf(args: &[String]) -> ExitCode {
+    let Some(path) = args.first() else {
+        eprintln!("perf needs a model path\n\n{USAGE}");
+        return ExitCode::from(2);
+    };
+    let path = PathBuf::from(path);
+    let max_tokens = flag(args, "--tokens", 32) as usize;
+    let limit = flag(args, "--ctx", 0) as usize;
+    let prompt = args
+        .windows(2)
+        .find(|w| w[0] == "--prompt")
+        .map(|w| w[1].clone())
+        .unwrap_or_else(|| "Hello".into());
+
+    println!("stratum perf (storage-to-compute runtime)");
+    let mut rt = match open_runtime(&path, limit, args) {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("model: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let cfg = rt.cfg;
+    let io_mode = if rt.cached { "page cache" } else { "O_DIRECT" };
+    println!(
+        "  model     {} layers, {} embd, {} heads ({} kv), ctx {} (kv sized for {})",
+        cfg.layers, cfg.n_embd, cfg.n_heads, cfg.n_kv_heads, cfg.context, rt.kv_context()
+    );
+    println!(
+        "  runtime   {} tile workers, {} MiB tiles, {}",
+        rt.threads,
+        rt.pool_counters().slot_capacity / (1024 * 1024),
+        io_mode
+    );
+
+    println!("\nmemory budget by category:");
+    for line in rt.memory_report().to_string().lines() {
+        println!("  {line}");
+    }
+
+    let out = match rt.generate(&prompt, max_tokens) {
+        Ok(out) => out,
+        Err(e) => {
+            eprintln!("inference failed: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let pool = rt.pool_counters();
+    println!("\nmeasured on this run:");
+    for line in rt.counters.to_string().lines() {
+        println!("  {line}");
+    }
+    println!("  pool high-water  {} of {} slots", pool.high_water, pool.slot_count);
+    println!("  pool waits       {} us across {} contended acquires", pool.total_wait_us, pool.contended_acquires);
+    let tiles = rt.counters.tiles;
+    if tiles > 0 {
+        let avg = rt.counters.bytes_read as f64 / tiles as f64;
+        println!("  avg tile         {:.0} bytes over {} tiles", avg, tiles);
+    }
+    println!(
+        "  read overlap     {} parallel workers, sum of worker times",
+        rt.threads
+    );
+    println!("\noutput: {out:?}");
+    ExitCode::SUCCESS
+}
+
+fn cmd_infer(args: &[String]) -> ExitCode {
+    let Some(path) = args.first() else {
+        eprintln!("infer needs a model path\n\n{USAGE}");
+        return ExitCode::from(2);
+    };
+    let path = PathBuf::from(path);
+    let max_tokens = flag(args, "--tokens", 32) as usize;
+    let prompt = args
+        .windows(2)
+        .find(|w| w[0] == "--prompt")
+        .map(|w| w[1].clone())
+        .unwrap_or_else(|| "Hello".into());
+
+    println!("stratum infer (storage-to-compute runtime)");
+    let mut rt = match open_runtime(&path, usize::MAX, args) {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("model: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let cfg = rt.cfg;
+    println!(
+        "  model     {} layers, {} embd, {} heads ({} kv), ctx {}",
+        cfg.layers, cfg.n_embd, cfg.n_heads, cfg.n_kv_heads, cfg.context
+    );
+    println!("  prompt    {prompt:?}");
+    println!();
+
+    let start = std::time::Instant::now();
+    let out = match rt.generate(&prompt, max_tokens) {
+        Ok(out) => out,
+        Err(e) => {
+            eprintln!("inference failed: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let elapsed = start.elapsed().as_secs_f64();
+    println!("{out}");
+    println!();
+    println!("  {max_tokens} tokens requested in {elapsed:.3}s");
+    for line in rt.counters.to_string().lines() {
+        println!("  {line}");
+    }
+    ExitCode::SUCCESS
+}
+
 fn cmd_generate(args: &[String]) -> ExitCode {
     let Some(path) = args.first() else { eprintln!("generate needs a model path"); return ExitCode::from(2); };
     let path = PathBuf::from(path);

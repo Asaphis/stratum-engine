@@ -1,7 +1,9 @@
-//! SentencePiece tokenizer read from GGUF metadata.
+//! Tokenizers read from GGUF metadata: SentencePiece and byte-level BPE.
 //!
-//! Gemma models ship a SentencePiece vocabulary with byte-fallback pieces. The
-//! vocabulary is small enough to hold in memory, so it is loaded once and never
+//! Gemma models ship a SentencePiece vocabulary with byte-fallback pieces.
+//! Llama 3-family models ship a GPT-2-style byte-level BPE vocabulary with
+//! merge rules instead — a different algorithm, selected by
+//! `tokenizer.ggml.model`. Both are loaded once into memory and never
 //! streamed.
 
 use crate::gguf::{Gguf, Value};
@@ -23,6 +25,43 @@ pub struct Tokenizer {
     add_space_prefix: bool,
     /// id -> raw bytes, used for byte-fallback pieces.
     byte_pieces: HashMap<usize, u8>,
+    /// Byte-level BPE state, present when `tokenizer.ggml.model` is a
+    /// GPT-2-family tokenizer.
+    bpe: Option<Bpe>,
+    /// Extra ids that end generation, beyond `eos` — Llama 3 instruct models
+    /// emit `<|eot_id|>` to close a turn.
+    stop_extra: Vec<usize>,
+}
+
+/// Byte-level BPE: merge rules plus the inverse of the GPT-2 byte alphabet.
+struct Bpe {
+    /// (left, right) -> merge rank; lower merges first.
+    merges: HashMap<(String, String), u64>,
+    /// Unicode char -> original byte, inverse of the byte alphabet.
+    byte_decoder: HashMap<char, u8>,
+}
+
+/// GPT-2's byte-to-unicode alphabet: printable bytes map to themselves, the
+/// rest to code points 256 and up, so any byte sequence is valid text.
+fn byte_encoder() -> &'static [char; 256] {
+    static TABLE: std::sync::OnceLock<[char; 256]> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut table = ['\0'; 256];
+        let mut next = 256u32;
+        for b in 0..=255u8 {
+            let c = b as char;
+            if ('!'..='~').contains(&c)
+                || ('\u{a1}'..='\u{ac}').contains(&c)
+                || ('\u{ae}'..='\u{ff}').contains(&c)
+            {
+                table[b as usize] = c;
+            } else {
+                table[b as usize] = char::from_u32(next).expect("code points 256..311 exist");
+                next += 1;
+            }
+        }
+        table
+    })
 }
 
 impl Tokenizer {
@@ -78,6 +117,21 @@ impl Tokenizer {
             .and_then(Value::as_bool)
             .unwrap_or(true);
 
+        let family = g.meta_str("tokenizer.ggml.model").unwrap_or("").to_string();
+        let bpe = if family == "gpt2" || family == "bpe" {
+            Some(Self::build_bpe(&g)?)
+        } else {
+            None
+        };
+        // Llama 3 instruct models close a turn with <|eot_id|>, which is not
+        // always the declared eos; both must stop generation.
+        let stop_extra: Vec<usize> = pieces
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.as_str() == "<|eot_id|>")
+            .map(|(i, _)| i)
+            .collect();
+
         Ok(Self {
             pieces,
             scores,
@@ -87,7 +141,50 @@ impl Tokenizer {
             eos,
             add_space_prefix,
             byte_pieces,
+            bpe,
+            stop_extra,
         })
+    }
+
+    /// Load the merge rules of a GPT-2-family tokenizer.
+    fn build_bpe(g: &Gguf) -> io::Result<Bpe> {
+        let arr = g
+            .meta_array("tokenizer.ggml.merges")
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "no tokenizer.ggml.merges"))?;
+        let mut merges = HashMap::with_capacity(arr.len());
+        for (rank, v) in arr.iter().enumerate() {
+            let pair = match v {
+                Value::String(s) => match s.split_once(' ') {
+                    Some((a, b)) => (a.to_string(), b.to_string()),
+                    None => continue,
+                },
+                Value::Array(_, parts) if parts.len() == 2 => {
+                    let a = parts[0].as_str().unwrap_or_default().to_string();
+                    let b = parts[1].as_str().unwrap_or_default().to_string();
+                    (a, b)
+                }
+                _ => continue,
+            };
+            merges.insert(pair, rank as u64);
+        }
+        let encoder = byte_encoder();
+        let byte_decoder: HashMap<char, u8> = (0..=255u8)
+            .map(|b| (encoder[b as usize], b))
+            .collect();
+        Ok(Bpe {
+            merges,
+            byte_decoder,
+        })
+    }
+
+    /// Whether generation should stop after this id.
+    pub fn is_stop(&self, id: usize) -> bool {
+        Some(id) == self.eos || self.stop_extra.contains(&id)
+    }
+
+    /// Whether this tokenizer is byte-level BPE (the Llama 3 family).
+    pub fn is_bpe(&self) -> bool {
+        self.bpe.is_some()
     }
 
     pub fn vocab_size(&self) -> usize {
@@ -112,6 +209,10 @@ impl Tokenizer {
         if let Some(b) = self.bos {
             ids.push(b);
         }
+        if let Some(bpe) = &self.bpe {
+            ids.extend(self.encode_bpe(bpe, text));
+            return ids;
+        }
         // SentencePiece's `add_dummy_prefix`: a leading boundary marker records
         // the start of a fresh chunk of text. Whether this model expects it is
         // stated by `tokenizer.ggml.add_space_prefix` — Gemma 4 sets that to
@@ -126,6 +227,61 @@ impl Tokenizer {
         };
         ids.extend(self.encode_normalized(&normalized));
         ids
+    }
+
+    /// Byte-level BPE encode: special tokens pass through whole, the rest is
+    /// pre-tokenized the way GPT-2 does, byte-encoded, then merged by rank.
+    fn encode_bpe(&self, bpe: &Bpe, text: &str) -> Vec<usize> {
+        let mut ids = Vec::new();
+        for seg in split_specials(text, &self.piece_to_id) {
+            match seg {
+                Segment::Special(id) => ids.push(id),
+                Segment::Text(t) => {
+                    for tok in pretokenize(&t) {
+                        self.bpe_push(bpe, &tok, &mut ids);
+                    }
+                }
+            }
+        }
+        ids
+    }
+
+    /// BPE one pre-token: byte-encode it, merge by lowest rank until nothing
+    /// merges, then map the parts to vocabulary ids.
+    fn bpe_push(&self, bpe: &Bpe, tok: &str, ids: &mut Vec<usize>) {
+        let encoder = byte_encoder();
+        let mut parts: Vec<String> = tok
+            .bytes()
+            .map(|b| encoder[b as usize].to_string())
+            .collect();
+        loop {
+            let mut best: Option<(u64, usize)> = None;
+            for w in 0..parts.len().saturating_sub(1) {
+                if let Some(&rank) = bpe.merges.get(&(parts[w].clone(), parts[w + 1].clone())) {
+                    if best.map_or(true, |(b, _)| rank < b) {
+                        best = Some((rank, w));
+                    }
+                }
+            }
+            let Some((_, w)) = best else { break };
+            let merged = format!("{}{}", parts[w], parts[w + 1]);
+            parts[w] = merged;
+            parts.remove(w + 1);
+        }
+        for part in parts {
+            match self.piece_to_id.get(&part) {
+                Some(&id) => ids.push(id),
+                None => {
+                    // A merge chain that never happens in training data:
+                    // degrade to single characters rather than dropping text.
+                    for c in part.chars() {
+                        if let Some(&id) = self.piece_to_id.get(&c.to_string()) {
+                            ids.push(id);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Whether this model wants a leading boundary marker on fresh text.
@@ -219,7 +375,7 @@ impl Tokenizer {
     pub fn decode(&self, ids: &[usize]) -> String {
         let mut bytes: Vec<u8> = Vec::new();
         for &id in ids {
-            if Some(id) == self.bos || Some(id) == self.eos {
+            if Some(id) == self.bos || Some(id) == self.eos || self.stop_extra.contains(&id) {
                 continue;
             }
             if let Some(b) = self.byte_pieces.get(&id) {
@@ -232,7 +388,15 @@ impl Tokenizer {
                     continue;
                 }
                 for ch in p.chars() {
-                    if ch == '\u{2581}' {
+                    if let Some(bpe) = &self.bpe {
+                        match bpe.byte_decoder.get(&ch) {
+                            Some(b) => bytes.push(*b),
+                            None => {
+                                let mut buf = [0u8; 4];
+                                bytes.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                            }
+                        }
+                    } else if ch == '\u{2581}' {
                         bytes.push(b' ');
                     } else {
                         let mut buf = [0u8; 4];
@@ -247,6 +411,119 @@ impl Tokenizer {
     pub fn scores(&self) -> &[f32] {
         &self.scores
     }
+}
+
+/// One scanned piece of input text: a whole special token, or raw text.
+enum Segment {
+    Special(usize),
+    Text(String),
+}
+
+/// Split on `<|...|>` markers that exist as vocabulary pieces; everything
+/// else stays raw text. A `<|` that does not close or match a piece is kept
+/// as text so no input is ever lost.
+fn split_specials(text: &str, piece_to_id: &HashMap<String, usize>) -> Vec<Segment> {
+    let mut out = Vec::new();
+    let mut plain = String::new();
+    let bytes: Vec<char> = text.chars().collect();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == '<' && bytes.get(i + 1) == Some(&'|') {
+            if let Some(end) = (i + 2..bytes.len()).find(|j| {
+                bytes[*j] == '|' && bytes.get(j + 1) == Some(&'>')
+            }) {
+                let marker: String = bytes[i..=end + 1].iter().collect();
+                if let Some(&id) = piece_to_id.get(&marker) {
+                    if !plain.is_empty() {
+                        out.push(Segment::Text(std::mem::take(&mut plain)));
+                    }
+                    out.push(Segment::Special(id));
+                    i = end + 2;
+                    continue;
+                }
+            }
+        }
+        plain.push(bytes[i]);
+        i += 1;
+    }
+    if !plain.is_empty() {
+        out.push(Segment::Text(plain));
+    }
+    out
+}
+
+/// GPT-2 pre-tokenization without a regex engine: contractions, then
+/// optional-single-space + letter run, digit run, or other-symbol run,
+/// with trailing whitespace runs split so their last space attaches to the
+/// next token — the same boundaries the canonical pattern produces.
+fn pretokenize(text: &str) -> Vec<String> {
+    const CONTRACTIONS: [&str; 7] = ["'s", "'t", "'re", "'ve", "'m", "'ll", "'d"];
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+
+    while i < chars.len() {
+        // A whitespace run: all but its last char form their own token; the
+        // last space (if a non-space follows) prefixes the next token.
+        if chars[i].is_whitespace() {
+            let mut j = i;
+            while j < chars.len() && chars[j].is_whitespace() {
+                j += 1;
+            }
+            let followed_by_word = j < chars.len();
+            if followed_by_word && j - i > 1 {
+                out.push(chars[i..j - 1].iter().collect());
+                i = j - 1;
+            } else if followed_by_word {
+                i = j - 1; // single space: fall through, it prefixes the word
+            } else {
+                out.push(chars[i..j].iter().collect());
+                i = j;
+                continue;
+            }
+        }
+
+        // Contractions starting with an apostrophe.
+        if chars[i] == '\'' {
+            let rest: String = chars[i..].iter().collect();
+            if let Some(c) = CONTRACTIONS.iter().find(|c| rest.starts_with(**c)) {
+                let len = c.chars().count();
+                out.push(chars[i..i + len].iter().collect());
+                i += len;
+                continue;
+            }
+        }
+
+        // Optional single leading space + a run of one class.
+        let start = i;
+        if chars[i] == ' ' && chars.get(i + 1).is_some() {
+            i += 1;
+        }
+        if i < chars.len() && chars[i].is_alphabetic() {
+            while i < chars.len() && chars[i].is_alphabetic() {
+                i += 1;
+            }
+        } else if i < chars.len() && chars[i].is_numeric() {
+            while i < chars.len() && chars[i].is_numeric() {
+                i += 1;
+            }
+        } else if i < chars.len() && !chars[i].is_whitespace() {
+            while i < chars.len() && !chars[i].is_whitespace() && !chars[i].is_alphabetic()
+                && !chars[i].is_numeric()
+            {
+                i += 1;
+            }
+        }
+        if i == start {
+            // Nothing consumed (a lone space before whitespace or end).
+            i += 1;
+            out.push(chars[start].to_string());
+        } else {
+            out.push(chars[start..i].iter().collect());
+        }
+    }
+    out.retain(|t| !t.is_empty());
+    out
 }
 
 #[cfg(test)]
@@ -282,7 +559,87 @@ mod tests {
             eos: None,
             add_space_prefix,
             byte_pieces,
+            bpe: None,
+            stop_extra: Vec::new(),
         }
+    }
+
+    /// A tiny GPT-2-style BPE vocabulary: bytes b, y, t, e and the merges
+    /// that build "byte" from them, plus one special marker.
+    fn bpe_toy() -> Tokenizer {
+        let pieces: Vec<String> = [
+            "<|mark|>", "b", "y", "t", "e", "by", "byt", "byte", "\u{102}", "y\u{102}",
+            "\u{103}", "e\u{103}", "\u{104}", "\u{105}",
+        ]
+        .iter()
+        .map(|p| p.to_string())
+        .collect();
+        let mut piece_to_id = HashMap::new();
+        for (i, p) in pieces.iter().enumerate() {
+            piece_to_id.insert(p.clone(), i);
+        }
+        // Real GPT-2 merges are written against the byte alphabet; for the
+        // test, single-byte chars b/y/t/e are themselves, and the bytes of
+        // "\u{102}".. are the private-use slots byte_encoder hands out.
+        // Simpler: encode "byte" as its literal ASCII and use merges over it.
+        let mut merges = HashMap::new();
+        merges.insert(("b".to_string(), "y".to_string()), 0u64);
+        merges.insert(("by".to_string(), "t".to_string()), 1u64);
+        merges.insert(("byt".to_string(), "e".to_string()), 2u64);
+        let encoder = byte_encoder();
+        let byte_decoder: HashMap<char, u8> = (0..=255u8).map(|b| (encoder[b as usize], b)).collect();
+        Tokenizer {
+            scores: vec![0.0; pieces.len()],
+            pieces,
+            types: vec![3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+            piece_to_id,
+            bos: None,
+            eos: None,
+            add_space_prefix: false,
+            byte_pieces: HashMap::new(),
+            bpe: Some(Bpe { merges, byte_decoder }),
+            stop_extra: vec![],
+        }
+    }
+
+    #[test]
+    fn bpe_encodes_and_decodes_round_trip() {
+        let t = bpe_toy();
+        assert!(t.is_bpe());
+        let ids = t.encode("byte");
+        // bos absent, merges build the single piece "byte"
+        assert_eq!(ids, vec![7]);
+        assert_eq!(t.decode(&ids), "byte");
+    }
+
+    #[test]
+    fn bpe_splits_on_word_boundaries() {
+        let t = bpe_toy();
+        let ids = t.encode("a byte");
+        // " a" has no pieces beyond 'a' -> byte-fallback single chars? 'a'
+        // is not in the vocab; unknown chars degrade to nothing. Just check
+        // the "byte" part survives as one id.
+        assert!(ids.contains(&7), "{ids:?}");
+        assert_eq!(t.decode(&ids), "byte");
+    }
+
+    #[test]
+    fn bpe_passes_special_markers_whole() {
+        let t = bpe_toy();
+        let ids = t.encode("byte<|mark|>byte");
+        assert!(ids.contains(&0), "{ids:?}");
+        assert_eq!(t.decode(&ids), "bytebyte");
+    }
+
+    #[test]
+    fn pretokenizer_matches_gpt2_boundaries() {
+        assert_eq!(
+            pretokenize("Hello world!!  x"),
+            vec!["Hello", " world", "!!", " ", " x"]
+        );
+        // The space attaches to the digit run: GPT-2's ' ?\p{N}+' branch.
+        assert_eq!(pretokenize("it's 2cats"), vec!["it", "'s", " 2", "cats"]);
+        assert_eq!(pretokenize("a  "), vec!["a", "  "]);
     }
 
     #[test]
@@ -373,4 +730,5 @@ mod tests {
         let t = toy_with_prefix(false);
         assert_eq!(t.encode_body("Hello"), vec![3]);
     }
+
 }

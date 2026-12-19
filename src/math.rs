@@ -23,7 +23,7 @@ pub fn f16_to_f32(src: &[u8], dst: &mut [f32]) {
     }
 }
 
-fn f16_to_f32_one(h: u16) -> f32 {
+pub fn f16_to_f32_one(h: u16) -> f32 {
     let sign = ((h >> 15) & 1) as u32;
     let exp = ((h >> 10) & 0x1f) as u32;
     let mant = (h & 0x3ff) as u32;
@@ -31,9 +31,11 @@ fn f16_to_f32_one(h: u16) -> f32 {
         if mant == 0 {
             sign << 31
         } else {
-            // Subnormal: renormalise into a normal f32.
+            // Subnormal: renormalise into a normal f32. `e` counts the
+            // shifts, ending at -k after k shifts, so the biased exponent
+            // is 113 - k: mant * 2^-24 exactly.
             let mut m = mant;
-            let mut e = -1i32;
+            let mut e = 0i32;
             while m & 0x400 == 0 {
                 m <<= 1;
                 e -= 1;
@@ -62,8 +64,106 @@ pub fn decode(src: &[u8], dtype: crate::gguf::TensorType, dst: &mut [f32]) {
         }
         T::F16 => f16_to_f32(src, dst),
         T::BF16 => bf16_to_f32(src, dst),
+        T::Q4K => dequant_q4_k(src, dst),
+        T::Q6K => dequant_q6_k(src, dst),
+        T::Q8_0 => dequant_q8_0(src, dst),
         // Quantised types are rejected at load time for now; see README roadmap.
         other => panic!("decode: {other:?} not yet supported"),
+    }
+}
+
+/// Decode Q8_0 blocks (34 bytes per 32 elements: f16 scale + 32 i8 quants)
+/// into f32, llama.cpp reference layout. `dst.len()` must be a multiple
+/// of 32 and `src` must hold that many whole blocks.
+pub fn dequant_q8_0(src: &[u8], dst: &mut [f32]) {
+    let n_blocks = dst.len() / 32;
+    for b in 0..n_blocks {
+        let blk = &src[b * 34..b * 34 + 34];
+        let d = f16_to_f32_one(u16::from_le_bytes([blk[0], blk[1]]));
+        for (i, v) in dst[b * 32..(b + 1) * 32].iter_mut().enumerate() {
+            *v = blk[2 + i] as i8 as f32 * d;
+        }
+    }
+}
+
+/// The 6-bit scale/min unpacking of Q4_K and Q5_K, verbatim from the
+/// llama.cpp reference: eight 32-element sub-blocks share twelve packed
+/// scale bytes.
+fn get_scale_min_k4(j: usize, q: &[u8]) -> (u8, u8) {
+    if j < 4 {
+        (q[j] & 63, q[j + 4] & 63)
+    } else {
+        let d = (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4);
+        let m = (q[j + 4] >> 4) | ((q[j] >> 6) << 4);
+        (d, m)
+    }
+}
+
+/// Decode Q4_K blocks (144 bytes per 256 elements: f16 super-scales,
+/// 12 packed 6-bit scale/min bytes, 128 bytes of 4-bit quants) into f32,
+/// llama.cpp reference layout. `dst.len()` must be a multiple of 256.
+pub fn dequant_q4_k(src: &[u8], dst: &mut [f32]) {
+    let n_blocks = dst.len() / 256;
+    for b in 0..n_blocks {
+        let blk = &src[b * 144..b * 144 + 144];
+        let d = f16_to_f32_one(u16::from_le_bytes([blk[0], blk[1]])) as f64;
+        let min = f16_to_f32_one(u16::from_le_bytes([blk[2], blk[3]])) as f64;
+        let scales = &blk[4..16];
+        let qs = &blk[16..144];
+        let mut is = 0usize;
+        for (step, y) in dst[b * 256..(b + 1) * 256].chunks_exact_mut(64).enumerate() {
+            let (sc, m) = get_scale_min_k4(is, scales);
+            let d1 = d * sc as f64;
+            let m1 = min * m as f64;
+            let (sc, m) = get_scale_min_k4(is + 1, scales);
+            let d2 = d * sc as f64;
+            let m2 = min * m as f64;
+            let q = &qs[32 * step..32 * step + 32];
+            for (l, v) in y[..32].iter_mut().enumerate() {
+                *v = (d1 * (q[l] & 0xF) as f64 - m1) as f32;
+            }
+            for (l, v) in y[32..].iter_mut().enumerate() {
+                *v = (d2 * (q[l] >> 4) as f64 - m2) as f32;
+            }
+            is += 2;
+        }
+    }
+}
+
+/// Decode Q6_K blocks (210 bytes per 256 elements: 128 lower-nibble bytes,
+/// 64 upper-bit bytes, 16 i8 scales, one f16 super-scale) into f32,
+/// llama.cpp reference layout. `dst.len()` must be a multiple of 256.
+pub fn dequant_q6_k(src: &[u8], dst: &mut [f32]) {
+    let n_blocks = dst.len() / 256;
+    for b in 0..n_blocks {
+        let blk = &src[b * 210..b * 210 + 210];
+        let d = f16_to_f32_one(u16::from_le_bytes([blk[208], blk[209]])) as f64;
+        let ql = &blk[0..128];
+        let qh = &blk[128..192];
+        let sc = &blk[192..208];
+        let mut y = &mut dst[b * 256..(b + 1) * 256];
+        let mut ql_off = 0usize;
+        let mut qh_off = 0usize;
+        let mut sc_off = 0usize;
+        for _ in 0..2 {
+            for l in 0..32 {
+                let is = l / 16;
+                let q1 = ((ql[ql_off + l] & 0xF) | (((qh[qh_off + l] >> 0) & 3) << 4)) as i32 - 32;
+                let q2 =
+                    ((ql[ql_off + l + 32] & 0xF) | (((qh[qh_off + l] >> 2) & 3) << 4)) as i32 - 32;
+                let q3 = ((ql[ql_off + l] >> 4) | (((qh[qh_off + l] >> 4) & 3) << 4)) as i32 - 32;
+                let q4 = ((ql[ql_off + l + 32] >> 4) | (((qh[qh_off + l] >> 6) & 3) << 4)) as i32
+                    - 32;
+                y[l] = (d * sc[sc_off + is] as i8 as f64 * q1 as f64) as f32;
+                y[l + 32] = (d * sc[sc_off + is + 2] as i8 as f64 * q2 as f64) as f32;
+                y[l + 64] = (d * sc[sc_off + is + 4] as i8 as f64 * q3 as f64) as f32;
+                y[l + 96] = (d * sc[sc_off + is + 6] as i8 as f64 * q4 as f64) as f32;
+            }
+            y = &mut y[128..];
+            ql_off += 64;
+            qh_off += 32;
+            sc_off += 8;
+        }
     }
 }
 
@@ -257,6 +357,17 @@ mod tests {
     }
 
     #[test]
+    fn f16_subnormals_are_exact() {
+        // Subnormal f16 = mant * 2^-24. These appear as quant block scales
+        // in real GGUF files; a wrong exponent here halves every weight.
+        assert_eq!(f16_to_f32_one(0x0001), 2f32.powi(-24));
+        assert_eq!(f16_to_f32_one(0x0101), 257.0 * 2f32.powi(-24));
+        assert_eq!(f16_to_f32_one(0x03ff), 1023.0 * 2f32.powi(-24));
+        assert_eq!(f16_to_f32_one(0x8001), -2f32.powi(-24));
+        assert_eq!(f16_to_f32_one(0x0000), 0.0);
+    }
+
+    #[test]
     fn dot_matches_naive() {
         let a: Vec<f32> = (0..37).map(|i| i as f32 * 0.5).collect();
         let b: Vec<f32> = (0..37).map(|i| 1.0 + i as f32 * 0.25).collect();
@@ -354,5 +465,199 @@ mod tests {
         assert!(softcap(1000.0, 30.0) <= 30.0);
         assert!(softcap(-1000.0, 30.0) >= -30.0);
         assert!((softcap(0.0, 30.0)).abs() < 1e-6);
+    }
+
+    /// Quantize `values` into Q8_0 blocks the way a writer would: per 32
+    /// elements, d = max|v|/127 as f16, then round(v/d) as i8.
+    fn quantize_q8_0(values: &[f32]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for blk in values.chunks(32) {
+            let d = blk.iter().fold(0f32, |m, v| m.max(v.abs())) / 127.0;
+            bytes.extend_from_slice(&f16_bits(d).to_le_bytes());
+            for v in blk {
+                let q = (v / d).round().clamp(-127.0, 127.0) as i8;
+                bytes.push(q as u8);
+            }
+        }
+        bytes
+    }
+
+    fn f16_bits(v: f32) -> u16 {
+        // Minimal f32 -> f16 for normal-range test values (no subnormals).
+        let bits = v.to_bits();
+        let sign = ((bits >> 16) & 0x8000) as u16;
+        let exp = ((bits >> 23) & 0xFF) as i32 - 127 + 15;
+        let mant = bits & 0x007F_FFFF;
+        if exp >= 0x1F {
+            return sign | 0x7C00;
+        }
+        if exp <= 0 {
+            return sign;
+        }
+        sign | ((exp as u16) << 10) | ((mant >> 13) as u16)
+    }
+
+    #[test]
+    fn q8_0_roundtrip() {
+        let values: Vec<f32> = (0..64).map(|i| (i as f32 - 32.0) * 0.25).collect();
+        let bytes = quantize_q8_0(&values);
+        let mut out = vec![0f32; values.len()];
+        dequant_q8_0(&bytes, &mut out);
+        for (a, b) in out.iter().zip(values.iter()) {
+            assert!(
+                (a - b).abs() < 0.05 + 0.005 * b.abs(),
+                "{a} vs {b}"
+            );
+        }
+    }
+
+    #[test]
+    fn q6_k_block_layout() {
+        // One block, d = 1.0, integer scales: the decoded value is exactly
+        // scale * quant, so any byte-ordering mistake shows up as a wrong
+        // value, not rounding noise.
+        let d: f32 = 1.0;
+        let mut ql = [0u8; 128];
+        let mut qh = [0u8; 64];
+        let mut sc = [0i8; 16];
+        let mut expected = vec![0f32; 256];
+        // Distinct quants per nibble slot, distinct scales per sub-block.
+        for l in 0..32usize {
+            let is = l / 16;
+            let q1 = ((l % 31) as i32) - 32;
+            let q2 = ((l % 23) as i32) - 32;
+            let q3 = ((l % 17) as i32) - 32;
+            let q4 = ((l % 13) as i32) - 32;
+            // The stored 6-bit value is q + 32, split low nibble into ql and
+            // the top 2 bits into qh.
+            let (e1, e2, e3, e4) = (
+                (q1 + 32) as u8,
+                (q2 + 32) as u8,
+                (q3 + 32) as u8,
+                (q4 + 32) as u8,
+            );
+            ql[l] = (e1 & 0xF) | ((e3 & 0xF) << 4);
+            ql[l + 32] = (e2 & 0xF) | ((e4 & 0xF) << 4);
+            qh[l] = ((e1 >> 4) & 3) | (((e2 >> 4) & 3) << 2)
+                | (((e3 >> 4) & 3) << 4) | (((e4 >> 4) & 3) << 6);
+            let s = |k: usize| (k as i8 * 3 + 1);
+            sc[is] = s(is);
+            sc[is + 2] = s(is + 2);
+            sc[is + 4] = s(is + 4);
+            sc[is + 6] = s(is + 6);
+            let e = |q: i32, k: usize| d * s(k) as f32 * q as f32;
+            expected[l] = e(q1, is);
+            expected[l + 32] = e(q2, is + 2);
+            expected[l + 64] = e(q3, is + 4);
+            expected[l + 96] = e(q4, is + 6);
+            // Second half of the block: sc[8..16], ql[64..128], qh[32..64].
+            let is2 = 8 + l / 16;
+            let r1 = ((l % 29) as i32) - 32;
+            let r2 = ((l % 19) as i32) - 32;
+            let r3 = ((l % 11) as i32) - 32;
+            let r4 = ((l % 7) as i32) - 32;
+            let (f1, f2, f3, f4) = (
+                (r1 + 32) as u8,
+                (r2 + 32) as u8,
+                (r3 + 32) as u8,
+                (r4 + 32) as u8,
+            );
+            ql[l + 64] = (f1 & 0xF) | ((f3 & 0xF) << 4);
+            ql[l + 96] = (f2 & 0xF) | ((f4 & 0xF) << 4);
+            qh[l + 32] = ((f1 >> 4) & 3) | (((f2 >> 4) & 3) << 2)
+                | (((f3 >> 4) & 3) << 4) | (((f4 >> 4) & 3) << 6);
+            sc[is2] = s(is2);
+            sc[is2 + 2] = s(is2 + 2);
+            sc[is2 + 4] = s(is2 + 4);
+            sc[is2 + 6] = s(is2 + 6);
+            expected[128 + l] = e(r1, is2);
+            expected[160 + l] = e(r2, is2 + 2);
+            expected[192 + l] = e(r3, is2 + 4);
+            expected[224 + l] = e(r4, is2 + 6);
+        }
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&ql);
+        bytes.extend_from_slice(&qh);
+        bytes.extend_from_slice(&sc.iter().map(|s| *s as u8).collect::<Vec<u8>>());
+        bytes.extend_from_slice(&f16_bits(d).to_le_bytes());
+        assert_eq!(bytes.len(), 210);
+        let mut out = vec![0f32; 256];
+        dequant_q6_k(&bytes, &mut out);
+        assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn q4_k_block_layout() {
+        // d = 1.0, every min = 0: decoded values are scale * nibble exactly.
+        // Scale byte packing (inverse of get_scale_min_k4, with min = 0):
+        // q[0..4] = sc[0..4] | sc[4..8] high 2 bits << 6
+        // q[4..8] = 0 (mins)
+        // q[8..12] low nibble = sc[4..8] low 4 bits
+        let d: f32 = 1.0;
+        let sc: [u8; 8] = [1, 5, 9, 13, 17, 21, 25, 29];
+        let mut scales = [0u8; 12];
+        for j in 0..4 {
+            scales[j] = sc[j] & 63 | ((sc[j + 4] >> 4) << 6);
+            scales[j + 4] = 0;
+            scales[j + 8] = sc[j + 4] & 0xF;
+        }
+        let mut qs = [0u8; 128];
+        let mut expected = vec![0f32; 256];
+        for step in 0..4usize {
+            for l in 0..32usize {
+                let lo = 1 + ((l * 7 + step) % 14) as u8;
+                let hi = 2 + ((l * 5 + step) % 13) as u8;
+                qs[32 * step + l] = (lo & 0xF) | ((hi & 0xF) << 4);
+                expected[64 * step + l] = d * sc[2 * step] as f32 * lo as f32;
+                expected[64 * step + 32 + l] = d * sc[2 * step + 1] as f32 * hi as f32;
+            }
+        }
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&f16_bits(d).to_le_bytes());
+        bytes.extend_from_slice(&f16_bits(0.0).to_le_bytes());
+        bytes.extend_from_slice(&scales);
+        bytes.extend_from_slice(&qs);
+        assert_eq!(bytes.len(), 144);
+        let mut out = vec![0f32; 256];
+        dequant_q4_k(&bytes, &mut out);
+        assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn q4_k_with_min_offsets() {
+        // Non-zero mins: decoded = d * scale * q - min * m, with the min
+        // scales packed through the same six-bit layout.
+        let d: f32 = 2.0;
+        let sc = [3u8, 6, 11, 14, 19, 22, 27, 30];
+        let mn = [1u8, 2, 3, 4, 5, 6, 7, 8];
+        let mut scales = [0u8; 12];
+        for j in 0..4 {
+            scales[j] = sc[j] & 63 | ((sc[j + 4] >> 4) << 6);
+            scales[j + 4] = mn[j] & 63 | ((mn[j + 4] >> 4) << 6);
+            scales[j + 8] = (sc[j + 4] & 0xF) | ((mn[j + 4] & 0xF) << 4);
+        }
+        let mut qs = [0u8; 128];
+        let mut expected = vec![0f32; 256];
+        for step in 0..4usize {
+            for l in 0..32usize {
+                let lo = (l % 15) as u8 + 1;
+                let hi = ((l + 3) % 15) as u8 + 1;
+                qs[32 * step + l] = (lo & 0xF) | ((hi & 0xF) << 4);
+                expected[64 * step + l] = (d as f64 * sc[2 * step] as f64 * lo as f64
+                    - d as f64 * mn[2 * step] as f64)
+                    as f32;
+                expected[64 * step + 32 + l] = (d as f64 * sc[2 * step + 1] as f64 * hi as f64
+                    - d as f64 * mn[2 * step + 1] as f64)
+                    as f32;
+            }
+        }
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&f16_bits(d).to_le_bytes());
+        bytes.extend_from_slice(&f16_bits(d).to_le_bytes());
+        bytes.extend_from_slice(&scales);
+        bytes.extend_from_slice(&qs);
+        let mut out = vec![0f32; 256];
+        dequant_q4_k(&bytes, &mut out);
+        assert_eq!(out, expected);
     }
 }
