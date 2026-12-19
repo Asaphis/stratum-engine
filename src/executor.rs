@@ -287,6 +287,35 @@ pub fn run_matvec_stats_parallel(
     input: &[f32],
     threads: usize,
 ) -> Result<(Vec<f32>, MatVecStats), SliceError> {
+    let (mut outs, stats) = run_matvec_batch_stats_parallel(
+        source,
+        planner,
+        pool,
+        endpoint,
+        tensor,
+        std::slice::from_ref(&input),
+        threads,
+    )?;
+    let out = std::mem::take(&mut outs[0]);
+    Ok((out, stats))
+}
+
+/// The batched matvec executed by `threads` workers: one output per input
+/// vector, every tile of the tensor read from storage exactly once and
+/// multiplied against each input in turn. This is what lets a prompt of N
+/// tokens cost one pass over the weights instead of N.
+///
+/// Worker splitting, determinism, and pool discipline are the same as in
+/// [`run_matvec_stats_parallel`].
+pub fn run_matvec_batch_stats_parallel(
+    source: &dyn WeightSource,
+    planner: &mut Planner,
+    pool: &BufferPool,
+    endpoint: &(dyn ExecutionEndpoint + Sync),
+    tensor: &TensorMeta,
+    inputs: &[&[f32]],
+    threads: usize,
+) -> Result<(Vec<Vec<f32>>, MatVecStats), SliceError> {
     let op = planner.plan_matvec(tensor, source.len()?)?;
     let out_elements = op.output_elements as usize;
     let workers = threads.max(1).min(op.tiles.len().max(1));
@@ -300,9 +329,13 @@ pub fn run_matvec_stats_parallel(
         tiles: op.tiles.len() as u64,
         ..MatVecStats::default()
     };
-    let mut acc = vec![0f32; out_elements];
+    if inputs.is_empty() {
+        stats.bytes_read = 0;
+        return Ok((Vec::new(), stats));
+    }
+    let mut acc = vec![vec![0f32; out_elements]; inputs.len()];
 
-    let parts: Vec<Result<(Vec<f32>, MatVecStats), SliceError>> =
+    let parts: Vec<Result<(Vec<Vec<f32>>, MatVecStats), SliceError>> =
         std::thread::scope(|scope| {
             let handles: Vec<_> = op
                 .tiles
@@ -312,9 +345,10 @@ pub fn run_matvec_stats_parallel(
                     let pool = &*pool;
                     let endpoint = &*endpoint;
                     let op = &op;
-                    let input = input;
+                    let inputs = inputs;
                     scope.spawn(move || {
-                        let mut local = vec![0f32; out_elements];
+                        let mut locals: Vec<Vec<f32>> =
+                            vec![vec![0f32; out_elements]; inputs.len()];
                         let mut stats = MatVecStats::default();
 
                         if chunk.len() <= 1 || !pipelined {
@@ -326,11 +360,19 @@ pub fn run_matvec_stats_parallel(
                                     .read_exact_at(tile.range.offset, lease.as_mut_slice(len))?;
                                 stats.storage_us += t_read.elapsed().as_micros() as u64;
                                 let t_compute = std::time::Instant::now();
-                                endpoint.execute(op, tile, lease.as_slice(len), input, &mut local)?;
+                                for (i, input) in inputs.iter().enumerate() {
+                                    endpoint.execute(
+                                        op,
+                                        tile,
+                                        lease.as_slice(len),
+                                        input,
+                                        &mut locals[i],
+                                    )?;
+                                }
                                 stats.compute_us += t_compute.elapsed().as_micros() as u64;
                                 drop(lease);
                             }
-                            return Ok((local, stats));
+                            return Ok((locals, stats));
                         }
 
                         // Pipelined: a reader thread fills the next tile's
@@ -408,10 +450,20 @@ pub fn run_matvec_stats_parallel(
                                         in_flight = true;
                                     }
                                 }
-                                // 3. Compute this tile from its buffer.
+                                // 3. Compute this tile from its buffer, once
+                                // per input vector: the batch pays for the
+                                // read a single time.
                                 let lease = cur.as_ref().expect("current tile is filled");
                                 let t_compute = std::time::Instant::now();
-                                endpoint.execute(op, tile, lease.as_slice(len), input, &mut local)?;
+                                for (i, input) in inputs.iter().enumerate() {
+                                    endpoint.execute(
+                                        op,
+                                        tile,
+                                        lease.as_slice(len),
+                                        input,
+                                        &mut locals[i],
+                                    )?;
+                                }
                                 stats.compute_us += t_compute.elapsed().as_micros() as u64;
                                 cur = None;
                             }
@@ -419,7 +471,7 @@ pub fn run_matvec_stats_parallel(
                         })();
 
                         drop(job_tx);
-                        outcome.map(|_| (local, stats))
+                        outcome.map(|_| (locals, stats))
                     })
                 })
                 .collect();
@@ -433,11 +485,13 @@ pub fn run_matvec_stats_parallel(
         });
 
     for part in parts {
-        let (local, part_stats) = part?;
+        let (locals, part_stats) = part?;
         stats.storage_us += part_stats.storage_us;
         stats.compute_us += part_stats.compute_us;
-        for (a, b) in acc.iter_mut().zip(local.iter()) {
-            *a += b;
+        for (a, local) in acc.iter_mut().zip(locals.iter()) {
+            for (x, l) in a.iter_mut().zip(local.iter()) {
+                *x += l;
+            }
         }
     }
     stats.bytes_read = op.tiles.iter().map(|t| t.range.len).sum();

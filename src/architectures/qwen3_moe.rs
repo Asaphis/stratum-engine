@@ -10,7 +10,9 @@
 
 use crate::accounting::{MemoryReport, PerfCounters};
 use crate::buffer_pool::BufferPool;
-use crate::executor::{run_matvec_stats_parallel, MatVecEndpoint, SliceError};
+use crate::executor::{
+    run_matvec_batch_stats_parallel, run_matvec_stats_parallel, MatVecEndpoint, SliceError,
+};
 use crate::gguf::{Gguf, TensorType};
 use crate::math;
 use crate::planner::{DType, Planner, TensorMeta};
@@ -488,6 +490,29 @@ impl Qwen3MoeRuntime {
         Ok(out)
     }
 
+    fn matvec_on_batch(
+        planner: &mut Planner,
+        pool: &BufferPool,
+        counters: &mut PerfCounters,
+        source: &GgufModelSource,
+        meta: &TensorMeta,
+        inputs: &[&[f32]],
+        threads: usize,
+    ) -> Result<Vec<Vec<f32>>, InferenceError> {
+        let (outs, stats) = run_matvec_batch_stats_parallel(
+            source.source(),
+            planner,
+            pool,
+            &MatVecEndpoint,
+            meta,
+            inputs,
+            threads,
+        )
+        .map_err(InferenceError::from)?;
+        counters.add_matvec(&stats);
+        Ok(outs)
+    }
+
     /// Matvec against an always-active weight: planned, paged-in once, then
     /// served from RAM.
     fn matvec(&mut self, name: &str, x: &[f32]) -> Result<Vec<f32>, InferenceError> {
@@ -502,6 +527,28 @@ impl Qwen3MoeRuntime {
             &self.pinned,
             &meta,
             x,
+            self.threads,
+        )
+    }
+
+    /// Batched matvec against an always-active weight: one tile read,
+    /// one output per input vector.
+    fn matvec_batch(
+        &mut self,
+        name: &str,
+        inputs: &[&[f32]],
+    ) -> Result<Vec<Vec<f32>>, InferenceError> {
+        let meta = self
+            .pinned
+            .tensor_meta(name)
+            .map_err(InferenceError::from)?;
+        Self::matvec_on_batch(
+            &mut self.planner,
+            &self.pool,
+            &mut self.counters,
+            &self.pinned,
+            &meta,
+            inputs,
             self.threads,
         )
     }
@@ -530,6 +577,34 @@ impl Qwen3MoeRuntime {
             source,
             &meta,
             x,
+            self.threads,
+        )
+    }
+
+    /// Batched expert slab matvec: every prompt token routed to this expert
+    /// multiplies against the slab while it is in memory, so a slab shared
+    /// by several tokens is read from storage once for all of them.
+    fn expert_matvec_batch(
+        &mut self,
+        layer: usize,
+        kind: usize,
+        name: &str,
+        expert: usize,
+        inputs: &[&[f32]],
+    ) -> Result<Vec<Vec<f32>>, InferenceError> {
+        let meta = self.expert_meta(name, expert)?;
+        let source = if self.expert_pinned[layer][kind][expert] {
+            &self.pinned
+        } else {
+            &self.streamed
+        };
+        Self::matvec_on_batch(
+            &mut self.planner,
+            &self.pool,
+            &mut self.counters,
+            source,
+            &meta,
+            inputs,
             self.threads,
         )
     }
@@ -585,7 +660,42 @@ impl Qwen3MoeRuntime {
         }
         picked
     }
+}
 
+/// Causal attention for one head over a layer's KV cache: reads positions
+/// 0..=pos and returns the head's output vector. Shared by the single-token
+/// and batched forward passes of both adapters, which must produce
+/// identical results.
+pub(crate) fn attend_head(
+    kv_k: &[f32],
+    kv_v: &[f32],
+    kv_dim: usize,
+    kv_head: usize,
+    qh: &[f32],
+    head_dim: usize,
+    pos: usize,
+) -> Vec<f32> {
+    let mut out = vec![0f32; head_dim];
+    let mut scores = Vec::with_capacity(pos + 1);
+    for p in 0..=pos {
+        let kh = &kv_k[p * kv_dim + kv_head * head_dim..][..head_dim];
+        let mut dot = 0f32;
+        for (a, b) in qh.iter().zip(kh.iter()) {
+            dot += a * b;
+        }
+        scores.push(dot / (head_dim as f32).sqrt());
+    }
+    math::softmax(&mut scores, 1.0);
+    for (p, s) in scores.iter().enumerate() {
+        let vh = &kv_v[p * kv_dim + kv_head * head_dim..][..head_dim];
+        for (o, vi) in out.iter_mut().zip(vh.iter()) {
+            *o += s * vi;
+        }
+    }
+    out
+}
+
+impl Qwen3MoeRuntime {
     /// One decode step: token and position in, logits out.
     pub fn forward(&mut self, token: usize, pos: usize) -> Result<Vec<f32>, InferenceError> {
         let cfg = self.cfg;
@@ -659,25 +769,16 @@ impl Qwen3MoeRuntime {
             for head in 0..cfg.n_heads {
                 let kv_head = head / group;
                 let qh = &q[head * cfg.head_dim..(head + 1) * cfg.head_dim];
-                let mut scores = Vec::with_capacity(pos + 1);
-                for p in 0..=pos {
-                    let kh = &kv_k[p * kv_dim + kv_head * cfg.head_dim..][..cfg.head_dim];
-                    let mut dot = 0f32;
-                    for (a, b) in qh.iter().zip(kh.iter()) {
-                        dot += a * b;
-                    }
-                    scores.push(dot / (cfg.head_dim as f32).sqrt());
-                }
-                math::softmax(&mut scores, 1.0);
-                for (p, s) in scores.iter().enumerate() {
-                    let vh = &kv_v[p * kv_dim + kv_head * cfg.head_dim..][..cfg.head_dim];
-                    for (o, vi) in attn[head * cfg.head_dim..(head + 1) * cfg.head_dim]
-                        .iter_mut()
-                        .zip(vh.iter())
-                    {
-                        *o += s * vi;
-                    }
-                }
+                let oh = attend_head(
+                    kv_k,
+                    kv_v,
+                    kv_dim,
+                    kv_head,
+                    qh,
+                    cfg.head_dim,
+                    pos,
+                );
+                attn[head * cfg.head_dim..(head + 1) * cfg.head_dim].copy_from_slice(&oh);
             }
 
             let attn_out = self.matvec(&format!("blk.{layer}.attn_output.weight"), &attn)?;
@@ -743,6 +844,232 @@ impl Qwen3MoeRuntime {
         }
     }
 
+    /// Batched prefill: a whole run of prompt tokens in one pass over the
+    /// weights. Always-active weights are multiplied against every token
+    /// per tile read, and expert slabs are read once per prompt and shared
+    /// by every token routed to them, so a prompt of N tokens costs close
+    /// to one pass instead of N. KV entries land at positions
+    /// `pos0..pos0+tokens.len()`, exactly as the same tokens would in N
+    /// [`Self::forward`] calls, and the logits match those calls.
+    pub fn forward_batch(
+        &mut self,
+        tokens: &[usize],
+        pos0: usize,
+    ) -> Result<Vec<Vec<f32>>, InferenceError> {
+        if tokens.is_empty() {
+            return Ok(Vec::new());
+        }
+        let cfg = self.cfg;
+        if pos0 + tokens.len() > self.kv_context {
+            return Err(InferenceError::Unsupported(format!(
+                "prompt through position {} past the runtime context limit of {}",
+                pos0 + tokens.len() - 1,
+                cfg.context
+            )));
+        }
+        let n_embd = cfg.n_embd;
+        let kv_dim = cfg.kv_dim();
+        let group = cfg.n_heads / cfg.n_kv_heads;
+
+        let mut xs: Vec<Vec<f32>> = Vec::with_capacity(tokens.len());
+        for &t in tokens {
+            xs.push(self.embedding(t)?);
+        }
+
+        for layer in 0..cfg.layers {
+            let attn_w = self.vector(&format!("blk.{layer}.attn_norm.weight"))?;
+            let hs: Vec<Vec<f32>> = xs
+                .iter()
+                .map(|x| {
+                    let mut h = x.clone();
+                    math::rms_norm(&mut h, &attn_w, cfg.rms_eps);
+                    h
+                })
+                .collect();
+            let h_refs: Vec<&[f32]> = hs.iter().map(|h| h.as_slice()).collect();
+
+            let mut qs = self.matvec_batch(&format!("blk.{layer}.attn_q.weight"), &h_refs)?;
+            let mut ks = self.matvec_batch(&format!("blk.{layer}.attn_k.weight"), &h_refs)?;
+            let vs = self.matvec_batch(&format!("blk.{layer}.attn_v.weight"), &h_refs)?;
+
+            {
+                let q_norm = self.vector(&format!("blk.{layer}.attn_q_norm.weight"))?;
+                let k_norm = self.vector(&format!("blk.{layer}.attn_k_norm.weight"))?;
+                for qi in qs.iter_mut() {
+                    for head in 0..cfg.n_heads {
+                        math::rms_norm(
+                            &mut qi[head * cfg.head_dim..(head + 1) * cfg.head_dim],
+                            &q_norm,
+                            cfg.rms_eps,
+                        );
+                    }
+                }
+                for ki in ks.iter_mut() {
+                    for head in 0..cfg.n_kv_heads {
+                        math::rms_norm(
+                            &mut ki[head * cfg.head_dim..(head + 1) * cfg.head_dim],
+                            &k_norm,
+                            cfg.rms_eps,
+                        );
+                    }
+                }
+            }
+            for (i, qi) in qs.iter_mut().enumerate() {
+                let pos = pos0 + i;
+                for head in 0..cfg.n_heads {
+                    math::rope(
+                        &mut qi[head * cfg.head_dim..(head + 1) * cfg.head_dim],
+                        pos,
+                        cfg.rope_dim,
+                        cfg.rope_base,
+                    );
+                }
+            }
+            for (i, ki) in ks.iter_mut().enumerate() {
+                let pos = pos0 + i;
+                for head in 0..cfg.n_kv_heads {
+                    math::rope(
+                        &mut ki[head * cfg.head_dim..(head + 1) * cfg.head_dim],
+                        pos,
+                        cfg.rope_dim,
+                        cfg.rope_base,
+                    );
+                }
+            }
+
+            {
+                let cache = &mut self.kv_cache[layer];
+                for (i, (k, v)) in ks.iter().zip(vs.iter()).enumerate() {
+                    let pos = pos0 + i;
+                    cache.k[pos * kv_dim..(pos + 1) * kv_dim].copy_from_slice(k);
+                    cache.v[pos * kv_dim..(pos + 1) * kv_dim].copy_from_slice(v);
+                }
+            }
+            let cache = &self.kv_cache[layer];
+            let (kv_k, kv_v) = (&cache.k, &cache.v);
+
+            let attns: Vec<Vec<f32>> = qs
+                .iter()
+                .enumerate()
+                .map(|(i, q)| {
+                    let pos = pos0 + i;
+                    let mut attn = vec![0f32; cfg.n_heads * cfg.head_dim];
+                    for head in 0..cfg.n_heads {
+                        let kv_head = head / group;
+                        let qh = &q[head * cfg.head_dim..(head + 1) * cfg.head_dim];
+                        let oh = attend_head(
+                            kv_k,
+                            kv_v,
+                            kv_dim,
+                            kv_head,
+                            qh,
+                            cfg.head_dim,
+                            pos,
+                        );
+                        attn[head * cfg.head_dim..(head + 1) * cfg.head_dim].copy_from_slice(&oh);
+                    }
+                    attn
+                })
+                .collect();
+            let a_refs: Vec<&[f32]> = attns.iter().map(|a| a.as_slice()).collect();
+            let attn_outs =
+                self.matvec_batch(&format!("blk.{layer}.attn_output.weight"), &a_refs)?;
+            for (x, o) in xs.iter_mut().zip(attn_outs.iter()) {
+                for (xi, oi) in x.iter_mut().zip(o.iter()) {
+                    *xi += oi;
+                }
+            }
+
+            let ffn_w = self.vector(&format!("blk.{layer}.ffn_norm.weight"))?;
+            let h2s: Vec<Vec<f32>> = xs
+                .iter()
+                .map(|x| {
+                    let mut h = x.clone();
+                    math::rms_norm(&mut h, &ffn_w, cfg.rms_eps);
+                    h
+                })
+                .collect();
+            let h2_refs: Vec<&[f32]> = h2s.iter().map(|h| h.as_slice()).collect();
+            let router_logits =
+                self.matvec_batch(&format!("blk.{layer}.ffn_gate_inp.weight"), &h2_refs)?;
+            let routes: Vec<Vec<(usize, f32)>> =
+                router_logits.iter().map(|l| self.route(l)).collect();
+
+            // Group the tokens by chosen expert: each slab is read once and
+            // multiplied against every token that selected it.
+            let mut groups: std::collections::BTreeMap<usize, Vec<(usize, f32)>> =
+                std::collections::BTreeMap::new();
+            for (ti, route) in routes.iter().enumerate() {
+                for (expert, weight) in route {
+                    groups.entry(*expert).or_default().push((ti, *weight));
+                }
+            }
+            let mut moe: Vec<Vec<f32>> = vec![vec![0f32; n_embd]; tokens.len()];
+            for (expert, members) in groups {
+                let hxs: Vec<&[f32]> = members.iter().map(|(ti, _)| h2s[*ti].as_slice()).collect();
+                let gates = self.expert_matvec_batch(
+                    layer,
+                    0,
+                    &format!("blk.{layer}.ffn_gate_exps.weight"),
+                    expert,
+                    &hxs,
+                )?;
+                let ups = self.expert_matvec_batch(
+                    layer,
+                    1,
+                    &format!("blk.{layer}.ffn_up_exps.weight"),
+                    expert,
+                    &hxs,
+                )?;
+                let acts: Vec<Vec<f32>> = gates
+                    .into_iter()
+                    .zip(ups.into_iter())
+                    .map(|(g, u)| {
+                        g.iter()
+                            .zip(u.iter())
+                            .map(|(g, u)| silu(*g) * u)
+                            .collect()
+                    })
+                    .collect();
+                let a_refs: Vec<&[f32]> = acts.iter().map(|a| a.as_slice()).collect();
+                let downs = self.expert_matvec_batch(
+                    layer,
+                    2,
+                    &format!("blk.{layer}.ffn_down_exps.weight"),
+                    expert,
+                    &a_refs,
+                )?;
+                for (mi, (ti, weight)) in members.iter().enumerate() {
+                    for (m, d) in moe[*ti].iter_mut().zip(downs[mi].iter()) {
+                        *m += weight * d;
+                    }
+                }
+            }
+            for (x, m) in xs.iter_mut().zip(moe.into_iter()) {
+                for (xi, mi) in x.iter_mut().zip(m.iter()) {
+                    *xi += mi;
+                }
+            }
+        }
+
+        let out_w = self.vector("output_norm.weight")?;
+        let hs: Vec<Vec<f32>> = xs
+            .iter()
+            .map(|x| {
+                let mut h = x.clone();
+                math::rms_norm(&mut h, &out_w, cfg.rms_eps);
+                h
+            })
+            .collect();
+        let h_refs: Vec<&[f32]> = hs.iter().map(|h| h.as_slice()).collect();
+        // Qwen3-MoE ships an untied output head.
+        if self.pinned.tensor_info("output.weight").is_some() {
+            self.matvec_batch("output.weight", &h_refs)
+        } else {
+            self.matvec_batch("token_embd.weight", &h_refs)
+        }
+    }
+
     /// Greedy generation with a cancellation check called before every
     /// generated token.
     pub fn generate_ids_checked(
@@ -752,11 +1079,9 @@ impl Qwen3MoeRuntime {
         stop: &dyn Fn() -> bool,
     ) -> Result<Vec<usize>, InferenceError> {
         let mut out = Vec::new();
-        let mut logits: Option<Vec<f32>> = None;
         let t_prefill = std::time::Instant::now();
-        for (i, &t) in prompt.iter().enumerate() {
-            logits = Some(self.forward(t, i)?);
-        }
+        let batch = self.forward_batch(prompt, 0)?;
+        let mut logits: Option<Vec<f32>> = batch.last().cloned();
         self.counters.prefill_tokens += prompt.len() as u64;
         self.counters.prefill_us += t_prefill.elapsed().as_micros() as u64;
         let eos = self.tokenizer.eos();
@@ -1302,6 +1627,56 @@ pub(crate) mod tests {
             .0;
         assert_eq!(argmax_rt, argmax_ref);
         std::fs::remove_file(p).ok();
+    }
+
+    #[test]
+    fn forward_batch_matches_sequential_forward() {
+        let (p, mut rt, _w) = open_synthetic("batch");
+        let tokens = vec![5usize, 2, 9, 2, 5, 11];
+        let mut sequential: Vec<Vec<f32>> = Vec::new();
+        for (i, &t) in tokens.iter().enumerate() {
+            sequential.push(rt.forward(t, i).unwrap());
+        }
+        let (p2, mut rt2, _w2) = open_synthetic("batch2");
+        let batched = rt2.forward_batch(&tokens, 0).unwrap();
+        assert_eq!(batched.len(), tokens.len());
+        for (i, (b, s)) in batched.iter().zip(sequential.iter()).enumerate() {
+            for (a, e) in b.iter().zip(s.iter()) {
+                assert!(
+                    (a - e).abs() < 1e-4,
+                    "token {i}: batched logit {a} vs sequential {e}"
+                );
+            }
+        }
+        std::fs::remove_file(p).ok();
+        std::fs::remove_file(p2).ok();
+    }
+
+    #[test]
+    fn forward_batch_never_reads_more_than_sequential() {
+        let tokens = vec![5usize, 2, 9, 2, 5, 11, 0, 3, 2, 7];
+        let (p, mut rt, _w) = open_synthetic("bytes-seq");
+        for (i, &t) in tokens.iter().enumerate() {
+            rt.forward(t, i).unwrap();
+        }
+        let seq_bytes = rt.counters.bytes_read;
+        let seq_tiles = rt.counters.tiles;
+        let (p2, mut rt2, _w2) = open_synthetic("bytes-batch");
+        rt2.forward_batch(&tokens, 0).unwrap();
+        let batch_bytes = rt2.counters.bytes_read;
+        let batch_tiles = rt2.counters.tiles;
+        assert!(
+            batch_bytes < seq_bytes,
+            "batch read {batch_bytes} bytes, sequential {seq_bytes}"
+        );
+        assert!(
+            batch_tiles < seq_tiles,
+            "batch ran {} tiles, sequential {}",
+            batch_tiles,
+            seq_tiles
+        );
+        std::fs::remove_file(p).ok();
+        std::fs::remove_file(p2).ok();
     }
 
     #[test]
