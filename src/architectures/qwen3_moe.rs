@@ -198,6 +198,20 @@ fn silu(x: f32) -> f32 {
 static PHASE_ATTN_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static PHASE_MOE_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static PHASE_GLUE_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MOE_MATVEC_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MOE_PREP_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static ATTN_MATVEC_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Fine-grained decode-phase split for `STRATUM_PHASE_STATS=1`: inside the
+/// MoE phase, time spent in expert matvecs versus routing and assembly, and
+/// the matvec share of the attention phase.
+pub fn sub_phase_stats() -> (u64, u64, u64) {
+    (
+        MOE_MATVEC_US.load(std::sync::atomic::Ordering::Relaxed),
+        MOE_PREP_US.load(std::sync::atomic::Ordering::Relaxed),
+        ATTN_MATVEC_US.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
 
 /// Decode-phase wall-clock split, for `STRATUM_PHASE_STATS=1`: attention
 /// (norm, QKV, heads, output projection), the MoE block, and everything
@@ -782,6 +796,9 @@ impl Qwen3MoeRuntime {
         h2s: &[Vec<f32>],
     ) -> Result<Vec<Vec<f32>>, InferenceError> {
         let cfg = self.cfg;
+        let phase = std::env::var_os("STRATUM_PHASE_STATS").is_some();
+        let t_prep = std::time::Instant::now();
+        let mut matvec_us = 0u64;
         let mut moe = vec![vec![0f32; cfg.n_embd]; h2s.len()];
 
         for (expert, members) in routed {
@@ -800,7 +817,9 @@ impl Qwen3MoeRuntime {
             .iter()
             .map(|(_, _, toks)| toks.iter().map(|ti| h2s[*ti].as_slice()).collect())
             .collect();
+        let t_matvec = std::time::Instant::now();
         let outs = self.run_expert_jobs(layer, &jobs, &job_inputs)?;
+        matvec_us += t_matvec.elapsed().as_micros() as u64;
 
         // Activations, then the down projection over the same grouping.
         let mut down_jobs: Vec<(usize, usize, Vec<usize>)> = Vec::new();
@@ -826,7 +845,9 @@ impl Qwen3MoeRuntime {
             .enumerate()
             .map(|(k, (_, _, _))| acts[k].iter().map(|a| a.as_slice()).collect())
             .collect();
+        let t_matvec = std::time::Instant::now();
         let down_outs = self.run_expert_jobs(layer, &down_jobs, &down_inputs)?;
+        matvec_us += t_matvec.elapsed().as_micros() as u64;
 
         for (k, (_expert, members)) in routed.iter().enumerate() {
             let downs = &down_outs[k];
@@ -835,6 +856,11 @@ impl Qwen3MoeRuntime {
                     *m += weight * d;
                 }
             }
+        }
+        if phase {
+            let prep_us = t_prep.elapsed().as_micros() as u64 - matvec_us;
+            MOE_MATVEC_US.fetch_add(matvec_us, std::sync::atomic::Ordering::Relaxed);
+            MOE_PREP_US.fetch_add(prep_us, std::sync::atomic::Ordering::Relaxed);
         }
         Ok(moe)
     }
@@ -961,9 +987,16 @@ impl Qwen3MoeRuntime {
                 math::rms_norm(&mut h, &w, cfg.rms_eps);
             }
 
+            let mut attn_matvec_us = 0u64;
+            let t_m = std::time::Instant::now();
             let mut q = self.matvec(&format!("blk.{layer}.attn_q.weight"), &h)?;
+            attn_matvec_us += t_m.elapsed().as_micros() as u64;
+            let t_m = std::time::Instant::now();
             let mut k = self.matvec(&format!("blk.{layer}.attn_k.weight"), &h)?;
+            attn_matvec_us += t_m.elapsed().as_micros() as u64;
+            let t_m = std::time::Instant::now();
             let v = self.matvec(&format!("blk.{layer}.attn_v.weight"), &h)?;
+            attn_matvec_us += t_m.elapsed().as_micros() as u64;
 
             {
                 let q_norm = self.vector(&format!("blk.{layer}.attn_q_norm.weight"))?;
@@ -1026,7 +1059,10 @@ impl Qwen3MoeRuntime {
                 attn[head * cfg.head_dim..(head + 1) * cfg.head_dim].copy_from_slice(&oh);
             }
 
+            let t_m = std::time::Instant::now();
             let attn_out = self.matvec(&format!("blk.{layer}.attn_output.weight"), &attn)?;
+            attn_matvec_us += t_m.elapsed().as_micros() as u64;
+            ATTN_MATVEC_US.fetch_add(attn_matvec_us, std::sync::atomic::Ordering::Relaxed);
             for (xi, ai) in x.iter_mut().zip(attn_out.iter()) {
                 *xi += ai;
             }
