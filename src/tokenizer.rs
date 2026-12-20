@@ -325,6 +325,13 @@ impl Tokenizer {
     /// like a document instead of answering, so the wrapper is part of
     /// correct inference, not decoration.
     pub fn chat_prompt(&self, user: &str) -> Vec<usize> {
+        // DeepSeek-R1 family (including the Llama distills): the model is
+        // trained on `<｜User｜>…<｜Assistant｜>` even though its vocab also
+        // carries the llama-3 header tokens, which would push it into a
+        // degenerate pad/newline loop.
+        if self.special("<｜User｜>").is_some() {
+            return self.encode(&format!("<｜User｜>{user}<｜Assistant｜>"));
+        }
         if self.special("<|im_start|>").is_some() {
             return self.encode(&format!(
                 "<|im_start|>user\n{user}<|im_end|>\n<|im_start|>assistant\n"
@@ -406,18 +413,19 @@ enum Segment {
     Text(String),
 }
 
-/// Split on `<|...|>` markers that exist as vocabulary pieces; everything
-/// else stays raw text. A `<|` that does not close or match a piece is kept
-/// as text so no input is ever lost.
+/// Split on `<|...|>` and `<｜...｜>` markers that exist as vocabulary
+/// pieces; everything else stays raw text. A `<` that does not close or
+/// match a piece is kept as text so no input is ever lost.
 fn split_specials(text: &str, piece_to_id: &HashMap<String, usize>) -> Vec<Segment> {
+    let is_pipe = |c: char| c == '|' || c == '｜';
     let mut out = Vec::new();
     let mut plain = String::new();
     let bytes: Vec<char> = text.chars().collect();
     let mut i = 0usize;
     while i < bytes.len() {
-        if bytes[i] == '<' && bytes.get(i + 1) == Some(&'|') {
+        if bytes[i] == '<' && bytes.get(i + 1).copied().map(is_pipe).unwrap_or(false) {
             if let Some(end) = (i + 2..bytes.len()).find(|j| {
-                bytes[*j] == '|' && bytes.get(j + 1) == Some(&'>')
+                is_pipe(bytes[*j]) && bytes.get(j + 1) == Some(&'>')
             }) {
                 let marker: String = bytes[i..=end + 1].iter().collect();
                 if let Some(&id) = piece_to_id.get(&marker) {
@@ -708,6 +716,21 @@ mod tests {
             "one user turn and one assistant turn"
         );
         assert!(out.contains(&im_end), "the user turn must be closed");
+    }
+
+    #[test]
+    fn chat_prompt_uses_the_deepseek_template_when_the_model_ships_it() {
+        // DeepSeek-R1 distills carry the llama-3 header tokens in their vocab
+        // but are trained on the <｜User｜>/<｜Assistant｜> format; the
+        // header format drives them into a pad/newline loop.
+        let (t, ids) = with_specials(bpe_toy(), &["<｜User｜>", "<｜Assistant｜>"]);
+        let out = t.chat_prompt("Hello world");
+        assert_eq!(out[0], ids["<｜User｜>"], "must open with <｜User｜>");
+        assert_eq!(
+            out.last(),
+            Some(&ids["<｜Assistant｜>"]),
+            "must close with <｜Assistant｜>"
+        );
     }
 
     #[test]
