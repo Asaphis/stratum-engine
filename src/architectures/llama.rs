@@ -608,6 +608,13 @@ impl LlamaRuntime {
             let w = self.vector("output_norm.weight")?;
             math::rms_norm(&mut h, &w, cfg.rms_eps);
         }
+        if tap {
+            let e: f32 = h.iter().map(|v| v * v).sum();
+            eprintln!(
+                "tap pos{pos} final-norm ||h||^2={e:.4} h0..7={:?}",
+                &h[..8]
+            );
+        }
         // Tied-embedding models (Llama 3.2 1B among them) ship no separate
         // output matrix; the token embedding table is the output projection.
         let logits = if self.model.tensor_info("output.weight").is_some() {
