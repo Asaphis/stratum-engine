@@ -202,17 +202,20 @@ static PHASE_ATTN_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU6
 static PHASE_MOE_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static PHASE_GLUE_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static MOE_MATVEC_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MOE_MATVEC_PREFILL_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PREFILLING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static MOE_PREP_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static ATTN_MATVEC_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Fine-grained decode-phase split for `STRATUM_PHASE_STATS=1`: inside the
 /// MoE phase, time spent in expert matvecs versus routing and assembly, and
 /// the matvec share of the attention phase.
-pub fn sub_phase_stats() -> (u64, u64, u64) {
+pub fn sub_phase_stats() -> (u64, u64, u64, u64) {
     (
         MOE_MATVEC_US.load(std::sync::atomic::Ordering::Relaxed),
         MOE_PREP_US.load(std::sync::atomic::Ordering::Relaxed),
         ATTN_MATVEC_US.load(std::sync::atomic::Ordering::Relaxed),
+        MOE_MATVEC_PREFILL_US.load(std::sync::atomic::Ordering::Relaxed),
     )
 }
 
@@ -844,6 +847,7 @@ impl Qwen3MoeRuntime {
     ) -> Result<Vec<Vec<f32>>, InferenceError> {
         let cfg = self.cfg;
         let phase = std::env::var_os("STRATUM_PHASE_STATS").is_some();
+        let prefilling = PREFILLING.load(std::sync::atomic::Ordering::Relaxed);
         let t_prep = std::time::Instant::now();
         let mut matvec_us = 0u64;
         let mut moe = vec![vec![0f32; cfg.n_embd]; h2s.len()];
@@ -906,8 +910,12 @@ impl Qwen3MoeRuntime {
         }
         if phase {
             let prep_us = t_prep.elapsed().as_micros() as u64 - matvec_us;
-            MOE_MATVEC_US.fetch_add(matvec_us, std::sync::atomic::Ordering::Relaxed);
-            MOE_PREP_US.fetch_add(prep_us, std::sync::atomic::Ordering::Relaxed);
+            if prefilling {
+                MOE_MATVEC_PREFILL_US.fetch_add(matvec_us, std::sync::atomic::Ordering::Relaxed);
+            } else {
+                MOE_MATVEC_US.fetch_add(matvec_us, std::sync::atomic::Ordering::Relaxed);
+                MOE_PREP_US.fetch_add(prep_us, std::sync::atomic::Ordering::Relaxed);
+            }
         }
         Ok(moe)
     }
@@ -1188,7 +1196,7 @@ impl Qwen3MoeRuntime {
         let _n_embd = cfg.n_embd;
         let kv_dim = cfg.kv_dim();
         let group = cfg.n_heads / cfg.n_kv_heads;
-
+        PREFILLING.store(true, std::sync::atomic::Ordering::Relaxed);
         let mut xs: Vec<Vec<f32>> = Vec::with_capacity(tokens.len());
         for &t in tokens {
             xs.push(self.embedding(t)?);
@@ -1340,6 +1348,7 @@ impl Qwen3MoeRuntime {
             })
             .collect();
         let h_refs: Vec<&[f32]> = hs.iter().map(|h| h.as_slice()).collect();
+        PREFILLING.store(false, std::sync::atomic::Ordering::Relaxed);
         // Qwen3-MoE ships an untied output head.
         if self.pinned.tensor_info("output.weight").is_some() {
             self.matvec_batch("output.weight", &h_refs)

@@ -479,11 +479,12 @@ fn cmd_infer(args: &[String]) -> ExitCode {
             moe as f64 / 1000.0,
             glue as f64 / 1000.0
         );
-        let (moe_mv, moe_prep, attn_mv) =
+        let (moe_mv, moe_prep, attn_mv, moe_mv_pre) =
             architectures::qwen3_moe::sub_phase_stats();
         eprintln!(
-            "sub-phase moe-matvec {:.1} ms, moe-prep {:.1} ms, attn-matvec {:.1} ms",
+            "sub-phase moe-matvec {:.1} ms (prefill {:.1} ms), moe-prep {:.1} ms, attn-matvec {:.1} ms",
             moe_mv as f64 / 1000.0,
+            moe_mv_pre as f64 / 1000.0,
             moe_prep as f64 / 1000.0,
             attn_mv as f64 / 1000.0
         );
