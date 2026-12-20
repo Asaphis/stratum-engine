@@ -493,10 +493,8 @@ impl LlamaRuntime {
 
         for layer in 0..cfg.layers {
             let mut h = x.clone();
-            {
-                let w = self.vector(&format!("blk.{layer}.attn_norm.weight"))?;
-                math::rms_norm(&mut h, &w, cfg.rms_eps);
-            }
+            let w = self.vector(&format!("blk.{layer}.attn_norm.weight"))?;
+            math::rms_norm(&mut h, &w, cfg.rms_eps);
             if tap && layer == 0 {
                 let e: f32 = h.iter().map(|v| v * v).sum();
                 eprintln!(
