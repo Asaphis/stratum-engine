@@ -469,7 +469,12 @@ impl LlamaRuntime {
                 cfg.context
             )));
         }
+        let tap = std::env::var_os("STRATUM_TAP").is_some();
         let mut x = self.embedding(token)?;
+        if tap {
+            let e: f32 = x.iter().map(|v| v * v).sum();
+            eprintln!("tap pos{pos} embed ||x||^2={e:.4} x0={:?} x1={:?}", x[0], x[1]);
+        }
         let kv_dim = cfg.kv_dim();
         let group = cfg.n_heads / cfg.n_kv_heads;
 
@@ -479,10 +484,20 @@ impl LlamaRuntime {
                 let w = self.vector(&format!("blk.{layer}.attn_norm.weight"))?;
                 math::rms_norm(&mut h, &w, cfg.rms_eps);
             }
+            if tap && layer == 0 {
+                let e: f32 = h.iter().map(|v| v * v).sum();
+                eprintln!("tap L0 after attn_norm ||h||^2={e:.4} h0={:?}", h[0]);
+            }
 
             let mut q = self.matvec(&format!("blk.{layer}.attn_q.weight"), &h)?;
             let mut k = self.matvec(&format!("blk.{layer}.attn_k.weight"), &h)?;
             let v = self.matvec(&format!("blk.{layer}.attn_v.weight"), &h)?;
+            if tap && layer == 0 {
+                let eq: f32 = q.iter().map(|v| v * v).sum();
+                let ek: f32 = k.iter().map(|v| v * v).sum();
+                let ev: f32 = v.iter().map(|v| v * v).sum();
+                eprintln!("tap L0 q={eq:.4} k={ek:.4} v={ev:.4} q0={:?} k0={:?}", q[0], k[0]);
+            }
 
             for head in 0..cfg.n_heads {
                 math::rope(
@@ -538,6 +553,11 @@ impl LlamaRuntime {
             for (xi, ai) in x.iter_mut().zip(attn_out.iter()) {
                 *xi += ai;
             }
+            if tap && layer == 0 {
+                let ea: f32 = attn.iter().map(|v| v * v).sum();
+                let ex: f32 = x.iter().map(|v| v * v).sum();
+                eprintln!("tap L0 attn ||a||^2={ea:.4} after-resid ||x||^2={ex:.4}");
+            }
 
             let mut h2 = x.clone();
             {
@@ -555,6 +575,10 @@ impl LlamaRuntime {
             for (xi, di) in x.iter_mut().zip(down.iter()) {
                 *xi += di;
             }
+            if tap && layer == 0 {
+                let ex: f32 = x.iter().map(|v| v * v).sum();
+                eprintln!("tap L0 after ffn ||x||^2={ex:.4} x0={:?}", x[0]);
+            }
         }
 
         let mut h = x;
@@ -564,11 +588,22 @@ impl LlamaRuntime {
         }
         // Tied-embedding models (Llama 3.2 1B among them) ship no separate
         // output matrix; the token embedding table is the output projection.
-        if self.model.tensor_info("output.weight").is_some() {
+        let logits = if self.model.tensor_info("output.weight").is_some() {
             self.matvec("output.weight", &h)
         } else {
             self.matvec("token_embd.weight", &h)
+        }?;
+        if tap {
+            let max = logits.iter().cloned().fold(f32::MIN, f32::max);
+            let min = logits.iter().cloned().fold(f32::MAX, f32::min);
+            let argmax = logits
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+                .map(|(i, _)| i);
+            eprintln!("tap logits min={min:.4} max={max:.4} argmax={argmax:?}");
         }
+        Ok(logits)
     }
 
     /// Batched prefill: a whole run of prompt tokens in one pass over the
