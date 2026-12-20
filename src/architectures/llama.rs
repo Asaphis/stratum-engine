@@ -652,6 +652,7 @@ impl LlamaRuntime {
         }
         let kv_dim = cfg.kv_dim();
         let group = cfg.n_heads / cfg.n_kv_heads;
+        let tap = std::env::var_os("STRATUM_TAP").is_some();
 
         let mut xs: Vec<Vec<f32>> = Vec::with_capacity(tokens.len());
         for &t in tokens {
@@ -767,6 +768,15 @@ impl LlamaRuntime {
             for (x, d) in xs.iter_mut().zip(downs.iter()) {
                 for (xi, di) in x.iter_mut().zip(d.iter()) {
                     *xi += di;
+                }
+            }
+            if tap {
+                for (i, x) in xs.iter().enumerate() {
+                    let e: f32 = x.iter().map(|v| v * v).sum();
+                    eprintln!(
+                        "tap prefill L{layer} pos{} after ffn ||x||^2={e:.4}",
+                        pos0 + i
+                    );
                 }
             }
         }
