@@ -9,10 +9,8 @@
 //! experts are the part worth streaming from storage.
 
 use crate::accounting::{MemoryReport, PerfCounters};
-use crate::executor::{
-    run_matvec_batch_stats_parallel, run_matvec_groups_stats_parallel, run_matvec_stats_parallel,
-    MatVecEndpoint, MatVecGroup, MatVecPool, SliceError,
-};
+use crate::executor::{run_matvec_batch_stats_parallel, run_matvec_groups_stats_parallel, run_matvec_stats_parallel,
+    MatVecEndpoint, MatVecGroup, MatVecPool, SliceError, ExecutionEndpoint};
 use crate::gguf::{Gguf, TensorType};
 use crate::math;
 use crate::planner::{DType, Planner, TensorMeta};
@@ -783,6 +781,43 @@ impl Qwen3MoeRuntime {
         )
     }
 
+    /// Small matvec run inline on the calling thread through zero-copy
+    /// views: a router (0.3 MB) or an output projection (2.4 MB) finishes
+    /// faster alone than the dispatch round trip to the worker pool takes,
+    /// and every pooled call the decode chain skips is one the workers
+    /// spend idle instead of busy.
+    fn matvec_inline(&mut self, name: &str, x: &[f32]) -> Result<Vec<f32>, InferenceError> {
+        let meta = self
+            .pinned
+            .tensor_meta(name)
+            .map_err(InferenceError::from)?;
+        let source_len = self
+            .pinned
+            .source()
+            .len()
+            .map_err(|e| InferenceError::from(SliceError::Storage(e)))?;
+        let op = self
+            .planner
+            .plan_matvec(&meta, source_len)
+            .map_err(|e| InferenceError::from(SliceError::Plan(e)))?;
+        let mut out = vec![0f32; op.output_elements as usize];
+        for tile in &op.tiles {
+            let bytes = self
+                .pinned
+                .source()
+                .view(tile.range.offset, tile.range.len)
+                .ok_or_else(|| {
+                    InferenceError::Unsupported(format!(
+                        "inline view of {name} at {} misses the source",
+                        tile.range.offset
+                    ))
+                })?;
+            MatVecEndpoint.execute(&op, tile, bytes, x, &mut out)
+                .map_err(|e| InferenceError::from(SliceError::Compute(e)))?;
+        }
+        Ok(out)
+    }
+
     /// One expert-slab job list executed as grouped matvecs: jobs are
     /// partitioned by whether the RAM budget pinned their slabs, and each
     /// partition runs as a single grouped call whose tiles are shared by all
@@ -1119,7 +1154,7 @@ impl Qwen3MoeRuntime {
             }
 
             let t_m = std::time::Instant::now();
-            let attn_out = self.matvec(&format!("blk.{layer}.attn_output.weight"), &attn)?;
+            let attn_out = self.matvec_inline(&format!("blk.{layer}.attn_output.weight"), &attn)?;
             attn_matvec_us += t_m.elapsed().as_micros() as u64;
             ATTN_MATVEC_US.fetch_add(attn_matvec_us, std::sync::atomic::Ordering::Relaxed);
             for (xi, ai) in x.iter_mut().zip(attn_out.iter()) {
@@ -1136,7 +1171,7 @@ impl Qwen3MoeRuntime {
                 math::rms_norm(&mut h2, &w, cfg.rms_eps);
             }
 
-            let router = self.matvec(&format!("blk.{layer}.ffn_gate_inp.weight"), &h2)?;
+            let router = self.matvec_inline(&format!("blk.{layer}.ffn_gate_inp.weight"), &h2)?;
             let experts = self.route(&router);
             let routed: std::collections::BTreeMap<usize, Vec<(usize, f32)>> = experts
                 .into_iter()
