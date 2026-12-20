@@ -190,11 +190,14 @@ fn silu(x: f32) -> f32 {
 ///
 /// Two sources cover one file: whatever fits the RAM budget goes through
 /// the page cache so the OS keeps it resident, and the rest — expert slabs
-/// beyond the budget — goes direct, so streaming an unpinned expert never
-/// evicts a weight every token needs. The budget is filled first with the
-/// always-active weights (read every token), then with expert slabs in
-/// file order, which is where the per-token reads actually shrink: an
-/// expert that is pinned costs RAM, one that is not costs storage.
+/// beyond the budget — reads through an unhinted mmap of the same file, so
+/// a hot unpinned expert costs a page-cache read and only a genuinely cold
+/// one faults from storage; `STRATUM_DIRECT=1` streams those slabs direct
+/// instead, for the storage-bound measurements. The budget is filled first
+/// with the always-active weights (read every token), then with expert
+/// slabs by routing frequency, which is where the per-token reads actually
+/// shrink: an expert that is pinned costs RAM, one that is not costs
+/// storage only when the kernel has dropped it.
 static PHASE_ATTN_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static PHASE_MOE_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static PHASE_GLUE_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -292,10 +295,19 @@ impl Qwen3MoeRuntime {
         let metadata_bytes = gguf.data_offset;
         drop(gguf);
         let pinned = GgufModelSource::open_mmap(path)?;
-        let streamed = if cached {
+        // The streamed tier defaults to an unhinted mmap of the same file:
+        // unpinned slabs read zero-copy through the page cache, so a hot
+        // unpinned expert costs a memory read and only a genuinely cold one
+        // faults from storage — the kernel's LRU tracks the hot set, which
+        // frequency re-pinning leaves genuinely cold (it pins the slabs
+        // carrying ~94% of routings). `STRATUM_DIRECT=1` restores O_DIRECT
+        // streaming for the storage-bound measurements.
+        let streamed = if std::env::var_os("STRATUM_DIRECT").is_some() {
+            GgufModelSource::open(path)?
+        } else if cached {
             GgufModelSource::open_cached(path)?
         } else {
-            GgufModelSource::open(path)?
+            GgufModelSource::open_mmap(path)?
         };
 
         // Fill the RAM budget: always-active weights first, then expert

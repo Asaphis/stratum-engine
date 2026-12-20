@@ -625,6 +625,70 @@ pub fn run_matvec_groups_stats_parallel(
 }
 
 
+/// True when a tile can run the prepared-activation q8_K path: whole-row
+/// Q4_K/Q6_K geometry whose activation length is whole 256-element blocks.
+fn q8k_prepared_ok(op: &PlannedOp, tile: &crate::planner::Tile) -> bool {
+    matches!(
+        op.dtype,
+        crate::planner::DType::Q4K | crate::planner::DType::Q6K
+    ) && tile.col_begin == 0
+        && tile.cols == op.input_elements
+        && op.input_elements % 256 == 0
+}
+
+/// One tile's contribution with an already-quantized activation: the
+/// Q4_K/Q6_K branch of `MatVecEndpoint::execute` with the q8_K work done
+/// once per input instead of once per tile.
+fn execute_tile_q8k(
+    op: &PlannedOp,
+    tile: &crate::planner::Tile,
+    tile_bytes: &[u8],
+    act: &crate::simd::ActQ8K,
+    acc: &mut [f32],
+) -> Result<(), ComputeError> {
+    let tile_row_bytes =
+        op.dtype.row_bytes(tile.cols).map_err(ComputeError::BlockGeometry)? as usize;
+    let block0 = (tile.col_begin / 256) as usize;
+    for r in 0..tile.rows as usize {
+        let row = tile.row_begin as usize + r;
+        let base = r * tile_row_bytes;
+        acc[row] += match op.dtype {
+            crate::planner::DType::Q4K => crate::simd::dot_q4_k_q8k(
+                &tile_bytes[base..base + tile_row_bytes],
+                act,
+                block0,
+            ),
+            _ => crate::simd::dot_q6_k_q8k(
+                &tile_bytes[base..base + tile_row_bytes],
+                act,
+                block0,
+            ),
+        };
+    }
+    Ok(())
+}
+
+/// Compute one tile against one input, reusing `prepared` q8_K activations
+/// keyed by the input's address so inputs shared across groups (every
+/// expert of a layer shares the hidden state) quantize once per chunk.
+fn compute_tile_input(
+    op: &PlannedOp,
+    tile: &crate::planner::Tile,
+    tile_bytes: &[u8],
+    input: &[f32],
+    prepared: &mut std::collections::HashMap<usize, crate::simd::ActQ8K>,
+    acc: &mut [f32],
+) -> Result<(), ComputeError> {
+    if q8k_prepared_ok(op, tile) {
+        let act = prepared
+            .entry(input.as_ptr() as usize)
+            .or_insert_with(|| crate::simd::quantize_q8_k(input));
+        execute_tile_q8k(op, tile, tile_bytes, act, acc)
+    } else {
+        MatVecEndpoint.execute(op, tile, tile_bytes, input, acc)
+    }
+}
+
 /// One group's data as the persistent workers see it: owned tensor
 /// metadata and inputs shared by `Arc`, so a job is `'static` without
 /// copying activations per tile.
@@ -771,7 +835,8 @@ fn process_chunk(
     pipelined: bool,
     pool: &BufferPool,
 ) -> Result<(Vec<Vec<Vec<f32>>>, MatVecStats), SliceError> {
-    let endpoint = MatVecEndpoint;
+    let mut prepared: std::collections::HashMap<usize, crate::simd::ActQ8K> =
+        std::collections::HashMap::new();
     let mut locals: Vec<Vec<Vec<f32>>> = groups
         .iter()
         .enumerate()
@@ -794,7 +859,14 @@ fn process_chunk(
                 })?;
             let t_compute = std::time::Instant::now();
             for (j, input) in groups[*gi].inputs.iter().enumerate() {
-                endpoint.execute(&ops[*gi], tile, bytes, input, &mut locals[*gi][j])?;
+                compute_tile_input(
+                    &ops[*gi],
+                    tile,
+                    bytes,
+                    &input[..],
+                    &mut prepared,
+                    &mut locals[*gi][j],
+                )?;
             }
             stats.compute_us += t_compute.elapsed().as_micros() as u64;
         }
@@ -810,7 +882,14 @@ fn process_chunk(
             stats.storage_us += t_read.elapsed().as_micros() as u64;
             let t_compute = std::time::Instant::now();
             for (j, input) in groups[*gi].inputs.iter().enumerate() {
-                endpoint.execute(&ops[*gi], tile, lease.as_slice(len), input, &mut locals[*gi][j])?;
+                compute_tile_input(
+                    &ops[*gi],
+                    tile,
+                    lease.as_slice(len),
+                    &input[..],
+                    &mut prepared,
+                    &mut locals[*gi][j],
+                )?;
             }
             stats.compute_us += t_compute.elapsed().as_micros() as u64;
         }
@@ -874,7 +953,14 @@ fn process_chunk(
                 let lease = cur.as_ref().expect("current tile is filled");
                 let t_compute = std::time::Instant::now();
                 for (j, input) in groups[*gi].inputs.iter().enumerate() {
-                    endpoint.execute(&ops[*gi], tile, lease.as_slice(len), input, &mut locals[*gi][j])?;
+                    compute_tile_input(
+                        &ops[*gi],
+                        tile,
+                        lease.as_slice(len),
+                        &input[..],
+                        &mut prepared,
+                        &mut locals[*gi][j],
+                    )?;
                 }
                 stats.compute_us += t_compute.elapsed().as_micros() as u64;
                 drop(cur.take());
@@ -929,6 +1015,8 @@ impl MatVecPool {
             return Ok((acc, stats));
         }
 
+        let mut shared: std::collections::HashMap<usize, std::sync::Arc<[f32]>> =
+            std::collections::HashMap::new();
         let owned: Vec<OwnedGroup> = groups
             .iter()
             .map(|g| OwnedGroup {
@@ -936,7 +1024,12 @@ impl MatVecPool {
                 inputs: g
                     .inputs
                     .iter()
-                    .map(|input| std::sync::Arc::from(input.to_vec()))
+                    .map(|input| {
+                        shared
+                            .entry(input.as_ptr() as usize)
+                            .or_insert_with(|| std::sync::Arc::from(input.to_vec()))
+                            .clone()
+                    })
                     .collect(),
             })
             .collect();
@@ -1552,6 +1645,212 @@ mod pool_tests {
             dtype: DType::F32,
         };
         (source, path, meta)
+    }
+
+    /// Throughput probe for the 30B decode MoE path: eight experts per
+    /// layer, gate+up q4_K slabs of 768x2048 (884,736 B) and down q6_K
+    /// slabs of 2048x768 (1,290,240 B), all sharing one activation, run
+    /// through the persistent pool with 4 threads over 48 layers for 60
+    /// tokens. Prints effective GB/s of weight bytes so the grouped path
+    /// can be compared against the dense 8B rate and kernel capability.
+    #[test]
+    fn grouped_moe_decode_throughput() {
+        const EXPERTS: usize = 8;
+        const LAYERS: usize = 48;
+        const TOKENS: usize = 60;
+        let gate_slab = 884_736u64;
+        let down_slab = 1_290_240u64;
+        let per_layer = gate_slab * 2 * EXPERTS as u64 + down_slab * EXPERTS as u64;
+        let path = std::env::temp_dir().join(format!(
+            "stratum-moe-tp-{}.bin",
+            std::process::id()
+        ));
+        let mut bytes = vec![0u8; (per_layer * LAYERS as u64) as usize];
+        for (i, b) in bytes.iter_mut().enumerate() {
+            *b = (i % 251) as u8;
+        }
+        std::fs::write(&path, &bytes).unwrap();
+        let source: std::sync::Arc<dyn WeightSource> =
+            std::sync::Arc::new(crate::storage::mmap::MmapWeightSource::open(&path).unwrap());
+        let mut planner = Planner::new(4 << 20);
+        let mvp = MatVecPool::new(4, 4 << 20).unwrap();
+
+        let h: Vec<f32> = (0..2048).map(|i| (i % 13) as f32 * 0.02 - 0.12).collect();
+        let a: Vec<f32> = (0..768).map(|i| (i % 7) as f32 * 0.03 - 0.09).collect();
+        let h_ref: &[f32] = &h;
+        let a_ref: &[f32] = &a;
+
+        let gu_meta = |kind: usize, layer: usize, expert: usize| TensorMeta {
+            name: format!("gu{kind}-{layer}-{expert}"),
+            offset: layer as u64 * per_layer
+                + expert as u64 * 2 * gate_slab
+                + kind as u64 * gate_slab,
+            rows: 768,
+            cols: 2048,
+            dtype: DType::Q4K,
+        };
+        let dn_meta = |layer: usize, expert: usize| TensorMeta {
+            name: format!("dn-{layer}-{expert}"),
+            offset: layer as u64 * per_layer + 2 * gate_slab * EXPERTS as u64 + expert as u64 * down_slab,
+            rows: 2048,
+            cols: 768,
+            dtype: DType::Q6K,
+        };
+
+        let mut wall = std::time::Duration::ZERO;
+        let mut plan_wall = std::time::Duration::ZERO;
+        let mut worker_wall = std::time::Duration::ZERO;
+        let mut total_bytes = 0u64;
+        for token in 0..TOKENS + 2 {
+            let t0 = std::time::Instant::now();
+            for layer in 0..LAYERS {
+                let metas: Vec<TensorMeta> = (0..EXPERTS)
+                    .flat_map(|e| [(0usize, e), (1usize, e)].into_iter().map(move |(k, e)| gu_meta(k, layer, e)))
+                    .collect();
+                let dmetas: Vec<TensorMeta> = (0..EXPERTS).map(|e| dn_meta(layer, e)).collect();
+
+                let t_plan = std::time::Instant::now();
+                for m in &metas {
+                    planner.plan_matvec_for_threads(m, bytes.len() as u64, 4).unwrap();
+                }
+                for m in &dmetas {
+                    planner.plan_matvec_for_threads(m, bytes.len() as u64, 4).unwrap();
+                }
+                let plan_dt = t_plan.elapsed();
+
+                let t_worker = std::time::Instant::now();
+                let mut ops: Vec<PlannedOp> = Vec::with_capacity(metas.len());
+                for m in &metas {
+                    ops.push(planner.plan_matvec_for_threads(m, bytes.len() as u64, 4).unwrap());
+                }
+                let mut dops: Vec<PlannedOp> = Vec::with_capacity(dmetas.len());
+                for m in &dmetas {
+                    dops.push(planner.plan_matvec_for_threads(m, bytes.len() as u64, 4).unwrap());
+                }
+                // worker-compute only: same chunking as run_matvec_groups
+                let mut work: Vec<(usize, crate::planner::Tile)> = Vec::new();
+                for (gi, op) in ops.iter().enumerate() {
+                    for tile in &op.tiles {
+                        work.push((gi, *tile));
+                    }
+                }
+                let chunk_len = work.len().div_ceil(4);
+                let chunks: Vec<Vec<(usize, crate::planner::Tile)>> =
+                    work.chunks(chunk_len).map(|c| c.to_vec()).collect();
+                let groups_arc: std::sync::Arc<[OwnedGroup]> = metas
+                    .iter()
+                    .map(|m| OwnedGroup {
+                        tensor: m.clone(),
+                        inputs: vec![std::sync::Arc::from(h.clone())],
+                    })
+                    .collect::<Vec<_>>()
+                    .into();
+                let ops_arc: std::sync::Arc<[PlannedOp]> = ops.into();
+                let parts: Vec<_> = chunks
+                    .iter()
+                    .map(|chunk| {
+                        process_chunk(
+                            &*source,
+                            &groups_arc,
+                            &ops_arc,
+                            chunk,
+                            true,
+                            false,
+                            &mvp.buffers(),
+                        )
+                    })
+                    .collect();
+                let dgroups_arc: std::sync::Arc<[OwnedGroup]> = dmetas
+                    .iter()
+                    .map(|m| OwnedGroup {
+                        tensor: m.clone(),
+                        inputs: vec![std::sync::Arc::from(a.clone())],
+                    })
+                    .collect::<Vec<_>>()
+                    .into();
+                let mut dwork: Vec<(usize, crate::planner::Tile)> = Vec::new();
+                for (gi, op) in dops.iter().enumerate() {
+                    for tile in &op.tiles {
+                        dwork.push((gi, *tile));
+                    }
+                }
+                let dchunk_len = dwork.len().div_ceil(4);
+                let dchunks: Vec<Vec<(usize, crate::planner::Tile)>> =
+                    dwork.chunks(dchunk_len).map(|c| c.to_vec()).collect();
+                let dops_arc: std::sync::Arc<[PlannedOp]> = dops.into();
+                let dparts: Vec<_> = dchunks
+                    .iter()
+                    .map(|chunk| {
+                        process_chunk(
+                            &*source,
+                            &dgroups_arc,
+                            &dops_arc,
+                            chunk,
+                            true,
+                            false,
+                            &mvp.buffers(),
+                        )
+                    })
+                    .collect();
+                let mut w_compute = 0u64;
+                let mut w_storage = 0u64;
+                for p in parts.into_iter().chain(dparts) {
+                    let (ls, st) = p.unwrap();
+                    w_compute += st.compute_us;
+                    w_storage += st.storage_us;
+                    drop(ls);
+                }
+                let worker_dt = t_worker.elapsed();
+                if token == TOKENS + 1 && layer == 0 {
+                    println!("  worker-only: compute {} us, storage {} us per layer-pair", w_compute, w_storage);
+                }
+
+                let t_full = std::time::Instant::now();
+                let groups: Vec<MatVecGroup> = metas
+                    .iter()
+                    .map(|m| MatVecGroup {
+                        tensor: m.clone(),
+                        inputs: vec![h_ref],
+                    })
+                    .collect();
+                let (outs, stats) =
+                    mvp.run_matvec_groups(&mut planner, source.clone(), &groups).unwrap();
+                assert_eq!(outs.len(), 2 * EXPERTS);
+                drop(outs);
+                total_bytes += stats.bytes_read;
+                let dgroups: Vec<MatVecGroup> = dmetas
+                    .iter()
+                    .map(|m| MatVecGroup {
+                        tensor: m.clone(),
+                        inputs: vec![a_ref],
+                    })
+                    .collect();
+                let (_, dstats) =
+                    mvp.run_matvec_groups(&mut planner, source.clone(), &dgroups).unwrap();
+                total_bytes += dstats.bytes_read;
+                if token == TOKENS + 1 && layer == 0 {
+                    println!("  pooled: compute {} us, storage {} us per layer-pair", stats.compute_us + dstats.compute_us, stats.storage_us + dstats.storage_us);
+                }
+                let full_dt = t_full.elapsed();
+
+                plan_wall += plan_dt;
+                worker_wall += worker_dt;
+                wall += plan_dt + worker_dt + full_dt;
+            }
+        }
+        println!(
+            "grouped MoE decode: {:.1} GB/s weight bytes, {:.1} ms/token (moe part)",
+            total_bytes as f64 / wall.as_secs_f64() / 1e9,
+            wall.as_secs_f64() * 1000.0 / TOKENS as f64
+        );
+        println!(
+            "  split: plan {:.1} ms/tok, worker-only {:.1} ms/tok, dispatch+sum {:.1} ms/tok",
+            plan_wall.as_secs_f64() * 1000.0 / TOKENS as f64,
+            worker_wall.as_secs_f64() * 1000.0 / TOKENS as f64,
+            (wall - plan_wall - worker_wall).as_secs_f64() * 1000.0 / TOKENS as f64
+        );
+        drop(mvp);
+        std::fs::remove_file(&path).ok();
     }
 
     #[test]

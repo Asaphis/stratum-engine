@@ -246,10 +246,12 @@ impl LlamaRuntime {
         let tokenizer = Tokenizer::from_gguf(path)?;
         let metadata_bytes = gguf.data_offset;
         drop(gguf);
-        let model = if cached {
+        let model = if std::env::var_os("STRATUM_DIRECT").is_some() {
+            GgufModelSource::open(path)?
+        } else if cached {
             GgufModelSource::open_cached(path)?
         } else {
-            GgufModelSource::open(path)?
+            GgufModelSource::open_mmap(path)?
         };
         let pinned = GgufModelSource::open_mmap(path)?;
 

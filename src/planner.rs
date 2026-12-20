@@ -20,7 +20,7 @@ use std::fmt;
 /// Quantized dtypes are block-based: elements travel in fixed blocks that
 /// carry shared scales, so the atomic unit is the block, not the element.
 /// [`DType::block`] reports that unit; row math always goes through it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DType {
     U8,
     F32,
@@ -237,10 +237,13 @@ impl PlannedOp {
 }
 
 /// The planner. Holds nothing per-model: it plans from the metadata handed to
-/// it, so any source can execute the resulting plan.
+/// it, so any source can execute the resulting result. Decode re-issues the
+/// same matvecs every token, so plans for a (tensor, thread-count) key are
+/// cached and cloned out instead of recomputed.
 pub struct Planner {
     slot_capacity: u64,
     next_op_id: u64,
+    cache: std::collections::HashMap<(u64, u64, u64, u32, u32, usize), PlannedOp>,
 }
 
 impl Planner {
@@ -249,6 +252,7 @@ impl Planner {
         Self {
             slot_capacity,
             next_op_id: 0,
+            cache: std::collections::HashMap::new(),
         }
     }
 
@@ -286,7 +290,20 @@ impl Planner {
             let floor = Self::MIN_SPLIT_CAPACITY.min(self.slot_capacity);
             split.clamp(floor, self.slot_capacity)
         };
-        self.plan_matvec_impl(tensor, source_len, capacity)
+        let key = (
+            tensor.offset,
+            tensor.rows,
+            tensor.cols,
+            tensor.dtype as u32,
+            capacity as u32,
+            source_len as usize,
+        );
+        if let Some(cached) = self.cache.get(&key) {
+            return Ok(cached.clone());
+        }
+        let plan = self.plan_matvec_impl(tensor, source_len, capacity)?;
+        self.cache.insert(key, plan.clone());
+        Ok(plan)
     }
 
     /// Smallest tile worth issuing to a worker: below this, per-tile costs
