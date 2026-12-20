@@ -95,6 +95,12 @@ pub struct PerfCounters {
     pub pinned_read_bytes: u64,
     /// Bytes served from streamed (storage) weights.
     pub streamed_read_bytes: u64,
+    /// Speculative-decoding verify passes (one batched target pass each).
+    pub spec_verify_passes: u64,
+    /// Draft tokens proposed across all verify passes.
+    pub spec_proposed: u64,
+    /// Draft tokens the target agreed with.
+    pub spec_accepted: u64,
 }
 
 impl PerfCounters {
@@ -168,7 +174,18 @@ impl fmt::Display for PerfCounters {
         writeln!(f, "prefill          {} tokens in {:.2} ms", self.prefill_tokens, self.prefill_us as f64 / 1000.0)?;
         writeln!(f, "decode           {} tokens in {:.2} ms", self.decode_tokens, self.decode_us as f64 / 1000.0)?;
         writeln!(f, "bytes/token      {:.0}", self.bytes_per_decode_token())?;
-        write!(f, "decode speed     {:.2} tok/s", self.decode_tokens_per_second())
+        write!(f, "decode speed     {:.2} tok/s", self.decode_tokens_per_second())?;
+        if self.spec_verify_passes > 0 {
+            write!(
+                f,
+                "\nspeculative      {} verify passes, {}/{} drafts accepted ({:.2} tok/verify)",
+                self.spec_verify_passes,
+                self.spec_accepted,
+                self.spec_proposed,
+                self.spec_accepted as f64 / self.spec_verify_passes as f64
+            )?;
+        }
+        Ok(())
     }
 }
 

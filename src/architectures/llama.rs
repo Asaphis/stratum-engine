@@ -952,6 +952,178 @@ impl LlamaRuntime {
         Ok(out)
     }
 
+    /// Greedy speculative decoding: `draft` (a smaller llama-arch runtime
+    /// with the same vocabulary) proposes up to `draft_tokens` tokens per
+    /// round; this runtime verifies all of them in ONE batched pass, so a
+    /// storage-bound target pays its weight stream once for the whole round
+    /// instead of once per token. Greedy verification is lossless: the
+    /// emitted sequence equals plain greedy decoding's.
+    pub fn generate_ids_speculative(
+        &mut self,
+        prompt: &[usize],
+        max_tokens: usize,
+        draft: &mut LlamaRuntime,
+        draft_tokens: usize,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Vec<usize>, InferenceError> {
+        if draft_tokens == 0 {
+            return self.generate_ids_checked(prompt, max_tokens, stop);
+        }
+        let vocab = self.tokenizer.pieces_len();
+        if vocab != draft.tokenizer.pieces_len() {
+            return Err(InferenceError::Unsupported(format!(
+                "draft vocabulary {} does not match target {vocab}",
+                draft.tokenizer.pieces_len()
+            )));
+        }
+        let eos = self.tokenizer.eos();
+        let greedy = |logits: &[f32]| -> usize {
+            logits
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+                .map(|(i, _)| i)
+                .unwrap_or(0)
+        };
+
+        let t_prefill = std::time::Instant::now();
+        let batch = self.forward_batch(prompt, 0)?;
+        self.counters.prefill_tokens += prompt.len() as u64;
+        self.counters.prefill_us += t_prefill.elapsed().as_micros() as u64;
+        let mut out = vec![greedy(
+            batch
+                .last()
+                .ok_or_else(|| InferenceError::Unsupported("empty prompt".into()))?,
+        )];
+        let t_draft_prefill = std::time::Instant::now();
+        draft.forward_batch(prompt, 0)?;
+        draft.counters.prefill_tokens += prompt.len() as u64;
+        draft.counters.prefill_us += t_draft_prefill.elapsed().as_micros() as u64;
+
+        let t_decode = std::time::Instant::now();
+        // `last` sits at `pos`; both caches are valid through `pos`.
+        let mut pos = prompt.len();
+        while out.len() < max_tokens && !stop() {
+            // Draft phase: propose tokens for pos+1..pos+k. Each draft
+            // forward writes its own KV slot first, so stale entries from
+            // earlier rounds are overwritten before attention reads them.
+            let mut props: Vec<usize> = Vec::with_capacity(draft_tokens);
+            let mut d_last = *out.last().expect("out is never empty");
+            let mut d_pos = pos;
+            for _ in 0..draft_tokens {
+                if out.len() + props.len() >= max_tokens {
+                    break;
+                }
+                let logits = draft.forward(d_last, d_pos)?;
+                let next = greedy(&logits);
+                props.push(next);
+                d_last = next;
+                d_pos += 1;
+            }
+            if props.is_empty() {
+                break;
+            }
+
+            // Verify: one batched pass over [last, d1..dk] reads the
+            // target's weights once and scores every position.
+            let mut tokens = Vec::with_capacity(props.len() + 1);
+            tokens.push(*out.last().expect("out is never empty"));
+            tokens.extend_from_slice(&props);
+            let logits_all = self.forward_batch(&tokens, pos)?;
+            let accepted = (0..props.len())
+                .take_while(|&j| props[j] == greedy(&logits_all[j]))
+                .count();
+            let mut new_tokens: Vec<usize> = Vec::with_capacity(accepted + 1);
+            for j in 0..=accepted {
+                new_tokens.push(greedy(&logits_all[j]));
+            }
+
+            // When every draft was accepted, the draft's cache ends one
+            // position short of the target's (it never fed its final
+            // proposal); catch it up so the next round starts consistent.
+            if accepted == props.len() {
+                draft.forward(new_tokens[accepted - 1], pos + accepted)?;
+            }
+
+            self.counters.spec_verify_passes += 1;
+            self.counters.spec_proposed += props.len() as u64;
+            self.counters.spec_accepted += accepted as u64;
+            self.counters.decode_tokens += new_tokens.len() as u64;
+
+            for &t in &new_tokens {
+                if Some(t) == eos || self.tokenizer.is_stop(t) {
+                    return Ok(Self::finish_speculative(
+                        out,
+                        max_tokens,
+                        t_decode,
+                        &mut self.counters,
+                    ));
+                }
+                out.push(t);
+            }
+            pos += new_tokens.len();
+        }
+        Ok(Self::finish_speculative(
+            out,
+            max_tokens,
+            t_decode,
+            &mut self.counters,
+        ))
+    }
+
+    /// Speculative decoding over a chat-templated prompt.
+    pub fn generate_speculative(
+        &mut self,
+        prompt: &str,
+        max_tokens: usize,
+        draft: &mut LlamaRuntime,
+        draft_tokens: usize,
+    ) -> Result<String, InferenceError> {
+        let ids = self.tokenizer.chat_prompt(prompt);
+        if std::env::var_os("STRATUM_TOKEN_DEBUG").is_some() {
+            eprintln!("prompt ids {ids:?}");
+        }
+        let new = self.generate_ids_speculative(&ids, max_tokens, draft, draft_tokens, &|| false)?;
+        if std::env::var_os("STRATUM_TOKEN_DEBUG").is_some() {
+            eprintln!("output ids {new:?}");
+        }
+        Ok(self.tokenizer.decode(&new))
+    }
+
+    /// Speculative decoding over the raw prompt text with no chat template.
+    pub fn generate_speculative_raw(
+        &mut self,
+        prompt: &str,
+        max_tokens: usize,
+        draft: &mut LlamaRuntime,
+        draft_tokens: usize,
+    ) -> Result<String, InferenceError> {
+        let ids = self.tokenizer.encode(prompt);
+        if std::env::var_os("STRATUM_TOKEN_DEBUG").is_some() {
+            eprintln!("prompt ids {ids:?}");
+        }
+        let new = self.generate_ids_speculative(&ids, max_tokens, draft, draft_tokens, &|| false)?;
+        if std::env::var_os("STRATUM_TOKEN_DEBUG").is_some() {
+            eprintln!("output ids {new:?}");
+        }
+        Ok(self.tokenizer.decode(&new))
+    }
+
+    /// Drop overflow past the token budget and stop the decode clock.
+    fn finish_speculative(
+        out: Vec<usize>,
+        max_tokens: usize,
+        t_decode: std::time::Instant,
+        counters: &mut PerfCounters,
+    ) -> Vec<usize> {
+        counters.decode_us += t_decode.elapsed().as_micros() as u64;
+        if out.len() > max_tokens {
+            out[..max_tokens].to_vec()
+        } else {
+            out
+        }
+    }
+
     /// Encode, generate, decode: the engine's user-visible behaviour.
     /// `encode` already opens with BOS; adding it again would feed the model
     /// a doubled start-of-text token.
@@ -1372,6 +1544,40 @@ pub(crate) mod tests {
             .0;
         assert_eq!(argmax_rt, argmax_ref);
         std::fs::remove_file(p).ok();
+    }
+
+    #[test]
+    fn speculative_decoding_matches_greedy_exactly() {
+        let (p, mut target, _w) = open_synthetic("spec-target");
+        let (pd, mut draft, _wd) = open_synthetic("spec-draft");
+        let prompt = vec![5usize, 2, 9, 2, 5, 11];
+        let greedy = target
+            .generate_ids_checked(&prompt, 24, &|| false)
+            .unwrap();
+        let (p2, mut target2, _w2) = open_synthetic("spec-target2");
+        let (pd2, mut draft2, _wd2) = open_synthetic("spec-draft2");
+        let spec = target2
+            .generate_ids_speculative(&prompt, 24, &mut draft2, 4, &|| false)
+            .unwrap();
+        assert_eq!(spec, greedy, "speculative output must equal greedy");
+        std::fs::remove_file(p).ok();
+        std::fs::remove_file(pd).ok();
+        std::fs::remove_file(p2).ok();
+        std::fs::remove_file(pd2).ok();
+    }
+
+    #[test]
+    fn speculative_stats_count_verify_passes() {
+        let (p, mut target, _w) = open_synthetic("spec-stats-t");
+        let (pd, mut draft, _wd) = open_synthetic("spec-stats-d");
+        let prompt = vec![5usize, 2, 9, 2, 5, 11];
+        target
+            .generate_ids_speculative(&prompt, 16, &mut draft, 3, &|| false)
+            .unwrap();
+        assert!(target.counters.spec_verify_passes > 0);
+        assert!(target.counters.spec_proposed >= target.counters.spec_accepted);
+        std::fs::remove_file(p).ok();
+        std::fs::remove_file(pd).ok();
     }
 
     #[test]

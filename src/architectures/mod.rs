@@ -199,6 +199,24 @@ impl AnyRuntime {
         }
     }
 
+    /// Greedy speculative decoding with a llama-arch draft model. Only the
+    /// llama architecture implements it today; the draft must declare the
+    /// same vocabulary as the target.
+    pub fn generate_speculative_raw(
+        &mut self,
+        prompt: &str,
+        max_tokens: usize,
+        draft: &mut AnyRuntime,
+        draft_tokens: usize,
+    ) -> Result<String, String> {
+        match (self, draft) {
+            (Self::Llama(target), Self::Llama(draft)) => target
+                .generate_speculative_raw(prompt, max_tokens, draft, draft_tokens)
+                .map_err(|e| e.to_string()),
+            _ => Err("speculative decoding needs llama-architecture models".into()),
+        }
+    }
+
     /// Turn on environment-configured sampling for runtimes that default to
     /// greedy. Server request paths call this once per runtime.
     pub fn enable_default_sampling(&mut self) {

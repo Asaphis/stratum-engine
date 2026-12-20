@@ -51,6 +51,9 @@ COMMANDS:
     generate Run the forward pass and generate tokens from a prompt.
     infer    Generate with the storage-to-compute runtime (planner, pool,
              leased buffers, ranged weight reads) on a llama-family GGUF.
+             `--draft <gguf> [--draft-tokens n]` adds greedy speculative
+             decoding: the draft proposes, the target verifies in one
+             batched pass per round (lossless vs plain greedy).
     perf     Run `infer` and report the memory budget plus measured storage
              and compute time, bytes per token, and decode speed.
     chat     Interactive chat over the scheduler; /quit exits, /reset
@@ -387,9 +390,28 @@ fn cmd_infer(args: &[String]) -> ExitCode {
         .find(|w| w[0] == "--prompt")
         .map(|w| w[1].clone())
         .unwrap_or_else(|| "Hello".into());
+    let draft_path = args
+        .windows(2)
+        .find(|w| w[0] == "--draft")
+        .map(|w| PathBuf::from(&w[1]));
+    let draft_tokens = flag(args, "--draft-tokens", 4) as usize;
 
     println!("stratum infer (storage-to-compute runtime)");
-    let mut rt = match open_runtime(&path, usize::MAX, args) {
+    // A draft model needs real RAM beside the target's pinned weights and
+    // KV cache; shrink the target's pin budget to make room.
+    let mut target_args: Vec<String> = args.to_vec();
+    if draft_path.is_some() {
+        let ram = flag(args, "--ram", system_ram_bytes() * 3 / 4);
+        let reduced = ram.saturating_sub(1536 * 1024 * 1024);
+        target_args = args
+            .iter()
+            .filter(|a| a != &"--ram")
+            .cloned()
+            .collect();
+        target_args.push("--ram".into());
+        target_args.push(reduced.to_string());
+    }
+    let mut rt = match open_runtime(&path, usize::MAX, &target_args) {
         Ok(rt) => rt,
         Err(e) => {
             eprintln!("model: {e}");
@@ -403,11 +425,30 @@ fn cmd_infer(args: &[String]) -> ExitCode {
 
     let start = std::time::Instant::now();
     let raw = has_flag(args, "--raw");
-    let out = match if raw {
-        rt.generate_raw(&prompt, max_tokens)
-    } else {
-        rt.generate(&prompt, max_tokens)
-    } {
+    let generated = match (&draft_path, raw) {
+        (Some(draft_path), _) => {
+            let mut draft = match open_runtime(draft_path, usize::MAX, &target_args) {
+                Ok(d) => d,
+                Err(e) => {
+                    eprintln!("draft model: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            if raw {
+                rt.generate_speculative_raw(&prompt, max_tokens, &mut draft, draft_tokens)
+            } else {
+                match (&mut rt, &mut draft) {
+                    (architectures::AnyRuntime::Llama(t), architectures::AnyRuntime::Llama(d)) => t
+                        .generate_speculative(&prompt, max_tokens, d, draft_tokens)
+                        .map_err(|e| e.to_string()),
+                    _ => Err("speculative decoding needs llama-architecture models".into()),
+                }
+            }
+        }
+        (None, true) => rt.generate_raw(&prompt, max_tokens),
+        (None, false) => rt.generate(&prompt, max_tokens),
+    };
+    let out = match generated {
         Ok(out) => out,
         Err(e) => {
             eprintln!("inference failed: {e}");

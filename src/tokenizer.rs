@@ -171,6 +171,12 @@ impl Tokenizer {
     }
 
     /// Whether generation should stop after this id.
+    /// Number of vocabulary pieces; two llama-family models can only
+    /// speculate for each other when they share it.
+    pub fn pieces_len(&self) -> usize {
+        self.pieces.len()
+    }
+
     pub fn is_stop(&self, id: usize) -> bool {
         Some(id) == self.eos || self.stop_extra.contains(&id)
     }
