@@ -499,7 +499,12 @@ impl LlamaRuntime {
             }
             if tap && layer == 0 {
                 let e: f32 = h.iter().map(|v| v * v).sum();
-                eprintln!("tap L0 after attn_norm ||h||^2={e:.4} h0={:?}", h[0]);
+                eprintln!(
+                    "tap L0 after attn_norm ||h||^2={e:.4} h0={:?} w0..7={:?} h0..7={:?}",
+                    h[0],
+                    &w[..8.min(w.len())],
+                    &h[..8]
+                );
             }
 
             let mut q = self.matvec(&format!("blk.{layer}.attn_q.weight"), &h)?;
