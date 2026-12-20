@@ -24,19 +24,23 @@ llama.cpp: llama_model_load: error loading model: unable to allocate
 Stock llama.cpp refuses to load this model on 15 GiB: its loader requires a
 single 32.8 GB allocation. Stratum loads and generates with the same file.
 
-## Head-to-head on the model llama.cpp's stock build refuses
+## The model ladder: capability first, then speed
 
-Same file, same prompt, same server:
+Every model tested with the same prompt, same server, 16 generated tokens.
+llama.cpp numbers use a rebuild with repacking disabled (its best possible
+chance on this machine; the stock build additionally refuses the 70B at
+load).
 
-| Engine | Load | Generation |
-|---|---|---|
-| llama.cpp (stock build) | **fails — 32.8 GB buffer required** | — |
-| llama.cpp (rebuild with repack disabled, mmap streaming) | loads | ~87 s/token (0.011 tok/s) |
-| **Stratum** | loads | **~41 s/token (0.024 tok/s)** |
+| Model (file size) | stock llama.cpp | llama.cpp (rebuild) | Stratum | Verdict |
+|---|---|---|---|---|
+| DeepSeek-R1-Distill-Llama-70B Q4_K_M (42.5 GB) | **refuses to load** (32.8 GB buffer) | runs, ~87 s/token (0.011 tok/s) | runs, **41 s/token (0.024 tok/s)** | **Stratum-only capability; 2.1x faster** |
+| Qwen3-30B-A3B Q4_K_M (18 GB) | runs | runs, 5.9 tok/s | runs, 3.23 tok/s | both run; llama.cpp 1.8x faster on MoE |
+| Llama-3.2-8B Q4_K_M (4.9 GB) | runs | runs, 4.70 tok/s | runs, 4.00 tok/s | comparable |
 
-Both working engines are disk-bound on a dense model (every weight is read
-every token); Stratum's pinned direct-I/O tile streaming runs the same
-generation about 2x faster than mmap page-fault streaming.
+Reading: as models grow past the RAM, Stratum's advantage grows — it is the
+only stock engine that runs them, and on the far side of the RAM wall it is
+faster than mmap streaming. On models that fit comfortably, llama.cpp's
+mature MoE kernels are ahead; closing that gap is the current speed work.
 
 ## Where both engines run, the honest comparison
 
