@@ -122,16 +122,25 @@ impl GgufModelSource {
     /// Describe one stored tensor to the planner.
     ///
     /// GGUF stores `ne[0]` fastest, so a stored `rows × cols` matrix appears
-    /// as `dims = [cols, rows]` — carried across in that order.
+    /// as `dims = [cols, rows]` — carried across in that order. Tensors with
+    /// more than two stored dimensions (some converters ship 4-D Q/K/V) are
+    /// flattened: `ne[0]` is the contiguous input dimension, and the
+    /// remaining axes multiply out to the output rows in file order.
     pub fn tensor_meta(&self, name: &str) -> Result<TensorMeta, AdapterError> {
         let t: &TensorInfo = self
             .gguf
             .tensor(name)
             .ok_or_else(|| AdapterError::UnknownTensor(name.to_string()))?;
-        if t.dims.len() != 2 {
+        if t.dims.is_empty() {
             return Err(AdapterError::NotTwoDimensional {
                 tensor: t.name.clone(),
-                dims: t.dims.len(),
+                dims: 0,
+            });
+        }
+        if t.dims.len() == 1 {
+            return Err(AdapterError::NotTwoDimensional {
+                tensor: t.name.clone(),
+                dims: 1,
             });
         }
         let dtype = match t.dtype {
@@ -152,7 +161,7 @@ impl GgufModelSource {
         Ok(TensorMeta {
             name: t.name.clone(),
             offset: t.offset,
-            rows: t.dims[1],
+            rows: t.dims[1..].iter().product(),
             cols: t.dims[0],
             dtype,
         })
