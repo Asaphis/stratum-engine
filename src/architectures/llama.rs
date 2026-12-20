@@ -793,11 +793,32 @@ impl LlamaRuntime {
         let h_refs: Vec<&[f32]> = hs.iter().map(|h| h.as_slice()).collect();
         // Tied-embedding models (Llama 3.2 1B among them) ship no separate
         // output matrix; the token embedding table is the output projection.
-        if self.model.tensor_info("output.weight").is_some() {
-            self.matvec_batch("output.weight", &h_refs)
+        let logits = if self.model.tensor_info("output.weight").is_some() {
+            self.matvec_batch("output.weight", &h_refs)?
         } else {
-            self.matvec_batch("token_embd.weight", &h_refs)
+            self.matvec_batch("token_embd.weight", &h_refs)?
+        };
+        if tap {
+            for (i, lg) in logits.iter().enumerate() {
+                let mut top: [(usize, f32); 5] = [(0, f32::MIN); 5];
+                for (v, &lv) in lg.iter().enumerate() {
+                    if lv > top[4].1 {
+                        let mut k = 4;
+                        while k > 0 && top[k - 1].1 < lv {
+                            top[k] = top[k - 1];
+                            k -= 1;
+                        }
+                        top[k] = (v, lv);
+                    }
+                }
+                eprintln!(
+                    "tap prefill pos{} logits top5={:?}",
+                    pos0 + i,
+                    &top[..]
+                );
+            }
         }
+        Ok(logits)
     }
 
     /// Greedy generation from encoded prompt ids; returns the new token ids.
