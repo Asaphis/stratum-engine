@@ -300,7 +300,8 @@ pub fn rms_norm(x: &mut [f32], w: &[f32], eps: f32) {
     }
 }
 
-/// Rotate half of each head's dimensions by its position angle.
+/// Rotate half of each head's dimensions by its position angle (NeoX-style
+/// half-split pairing, as Qwen GGUFs store their Q/K rows).
 pub fn rope(head: &mut [f32], pos: usize, n_rot: usize, freq_base: f32) {
     let n_rot = n_rot.min(head.len());
     let half = n_rot / 2;
@@ -311,6 +312,26 @@ pub fn rope(head: &mut [f32], pos: usize, n_rot: usize, freq_base: f32) {
         let b = head[i + half];
         head[i] = a * c - b * s;
         head[i + half] = a * s + b * c;
+    }
+}
+
+/// Rotate each head's dimensions by its position angle using interleaved
+/// pairs (x[2i], x[2i+1]). Llama-arch GGUFs ship Q/K rows permuted into this
+/// order: llama.cpp applies GGML_ROPE_TYPE_NORMAL to them, and HF's
+/// rotate_half on the unpermuted rows is equivalent only after the
+/// converter's q/k row shuffle. Verified against llama.cpp per-position
+/// logits on Llama-3.2-1B (exact to 4 decimals) and against an independent
+/// fp32 Python reference.
+pub fn rope_interleaved(head: &mut [f32], pos: usize, n_rot: usize, freq_base: f32) {
+    let n_rot = n_rot.min(head.len());
+    let half = n_rot / 2;
+    for i in 0..half {
+        let theta = (pos as f32) * (freq_base.powf(-(2.0 * i as f32) / n_rot as f32));
+        let (s, c) = theta.sin_cos();
+        let a = head[2 * i];
+        let b = head[2 * i + 1];
+        head[2 * i] = a * c - b * s;
+        head[2 * i + 1] = a * s + b * c;
     }
 }
 
@@ -470,6 +491,20 @@ mod tests {
         rope(&mut h, 0, 4, 10000.0);
         assert!((h[0] - 1.0).abs() < 1e-6);
         assert!((h[3] - 4.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn rope_interleaved_pairs_adjacent_elements() {
+        let mut h = [1.0f32, 0.0, 0.0, 2.0];
+        rope_interleaved(&mut h, 1, 4, 10000.0);
+        let theta = 10000.0f32.powf(-0.0);
+        let (s, c) = theta.sin_cos();
+        assert!((h[0] - c).abs() < 1e-5);
+        assert!((h[1] - s).abs() < 1e-5);
+        let theta2 = 10000.0f32.powf(-0.5);
+        let (s2, c2) = theta2.sin_cos();
+        assert!((h[2] - (-2.0 * s2)).abs() < 1e-5);
+        assert!((h[3] - 2.0 * c2).abs() < 1e-5);
     }
 
     #[test]

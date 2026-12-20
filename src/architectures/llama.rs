@@ -527,7 +527,7 @@ impl LlamaRuntime {
             }
 
             for head in 0..cfg.n_heads {
-                math::rope(
+                math::rope_interleaved(
                     &mut q[head * cfg.head_dim..(head + 1) * cfg.head_dim],
                     pos,
                     cfg.rope_dim,
@@ -535,7 +535,7 @@ impl LlamaRuntime {
                 );
             }
             for head in 0..cfg.n_kv_heads {
-                math::rope(
+                math::rope_interleaved(
                     &mut k[head * cfg.head_dim..(head + 1) * cfg.head_dim],
                     pos,
                     cfg.rope_dim,
@@ -707,7 +707,7 @@ impl LlamaRuntime {
             for (i, qi) in qs.iter_mut().enumerate() {
                 let pos = pos0 + i;
                 for head in 0..cfg.n_heads {
-                    math::rope(
+                    math::rope_interleaved(
                         &mut qi[head * cfg.head_dim..(head + 1) * cfg.head_dim],
                         pos,
                         cfg.rope_dim,
@@ -718,7 +718,7 @@ impl LlamaRuntime {
             for (i, ki) in ks.iter_mut().enumerate() {
                 let pos = pos0 + i;
                 for head in 0..cfg.n_kv_heads {
-                    math::rope(
+                    math::rope_interleaved(
                         &mut ki[head * cfg.head_dim..(head + 1) * cfg.head_dim],
                         pos,
                         cfg.rope_dim,
