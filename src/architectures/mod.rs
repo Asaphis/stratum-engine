@@ -38,7 +38,7 @@ impl AnyRuntime {
         drop(gguf);
         match arch.as_str() {
             "llama" | "qwen2" | "mistral" => {
-                llama::LlamaRuntime::open_with(path, max_context, threads, cached)
+                llama::LlamaRuntime::open_with(path, max_context, threads, cached, ram_budget)
                     .map(Self::Llama)
                     .map_err(|e| e.to_string())
             }
@@ -66,7 +66,10 @@ impl AnyRuntime {
                 if rt.cached {
                     "all weights pinned in page cache".into()
                 } else {
-                    "always-active weights pinned, rest streams".into()
+                    format!(
+                        "{:.2} GiB pinned, rest streams",
+                        rt.pinned_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+                    )
                 }
             }
             Self::Qwen3Moe(rt) => rt.pin_summary(),

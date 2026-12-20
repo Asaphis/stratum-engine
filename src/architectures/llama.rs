@@ -163,6 +163,14 @@ fn silu(x: f32) -> f32 {
 /// A llama model ready to run through the planned, pooled path.
 pub struct LlamaRuntime {
     model: GgufModelSource,
+    /// mmap view of the same file; serves every pinned tensor so the
+    /// kernel keeps those pages resident while the rest of the file
+    /// streams from storage.
+    pinned: GgufModelSource,
+    /// Tensor names served from the pinned mmap view.
+    pinned_names: std::collections::HashSet<String>,
+    /// Bytes of weights the RAM budget covers, for the perf banner.
+    pub pinned_bytes: u64,
     pub tokenizer: Tokenizer,
     pub cfg: LlamaConfig,
     mvp: MatVecPool,
@@ -202,12 +210,16 @@ impl LlamaRuntime {
     /// Open with every runtime knob explicit. `threads` of 0 selects
     /// [`Self::default_threads`]; `cached` reads weights through the page
     /// cache instead of direct I/O, which is the right choice when the whole
-    /// model fits in RAM.
+    /// model fits in RAM. `ram_budget` pins that many bytes of weights in
+    /// resident pages (always-active weights first, then tensors in file
+    /// order); the rest streams from storage on every token. Zero pins
+    /// nothing.
     pub fn open_with(
         path: &Path,
         max_context: usize,
         threads: usize,
         cached: bool,
+        ram_budget: u64,
     ) -> Result<Self, InferenceError> {
         let threads = if threads == 0 {
             Self::default_threads()
@@ -224,6 +236,49 @@ impl LlamaRuntime {
         } else {
             GgufModelSource::open(path)?
         };
+        let pinned = GgufModelSource::open_mmap(path)?;
+
+        let mut pinned_names = std::collections::HashSet::new();
+        let mut pinned_bytes = 0u64;
+        if cached {
+            for name in pinned.tensor_names() {
+                pinned_names.insert(name.to_string());
+            }
+            pinned_bytes = pinned
+                .tensor_names()
+                .filter_map(|n| pinned.tensor_info(n))
+                .map(|t| t.n_bytes)
+                .sum();
+        } else if ram_budget > 0 {
+            let mut budget = ram_budget;
+            for name in ["token_embd.weight", "output.weight", "output_norm.weight"] {
+                if let Some(t) = pinned.tensor_info(name) {
+                    if t.n_bytes <= budget {
+                        budget -= t.n_bytes;
+                        pinned_bytes += t.n_bytes;
+                        pinned_names.insert(name.to_string());
+                    }
+                }
+            }
+            for name in pinned.tensor_names() {
+                if pinned_names.contains(name) {
+                    continue;
+                }
+                let Some(t) = pinned.tensor_info(name) else {
+                    continue;
+                };
+                if t.n_bytes <= budget {
+                    budget -= t.n_bytes;
+                    pinned_bytes += t.n_bytes;
+                    pinned_names.insert(name.to_string());
+                }
+            }
+            for name in &pinned_names {
+                if let Some(t) = pinned.tensor_info(name) {
+                    pinned.advise_willneed(t.offset, t.n_bytes);
+                }
+            }
+        }
 
         let kv_context = cfg.context.min(max_context);
         if kv_context == 0 {
@@ -248,6 +303,9 @@ impl LlamaRuntime {
         let legacy_exec = std::env::var_os("STRATUM_LEGACY_EXEC").is_some();
         Ok(Self {
             model,
+            pinned,
+            pinned_names,
+            pinned_bytes,
             legacy_exec,
             tokenizer,
             cfg,
@@ -303,11 +361,22 @@ impl LlamaRuntime {
         (ffn_bytes + attn_bytes) as u64
     }
 
+    /// The weight source a tensor reads from: the pinned mmap view when the
+    /// RAM budget covers it, the streaming source otherwise.
+    fn weight_arc(&self, name: &str) -> std::sync::Arc<dyn crate::storage::WeightSource> {
+        if self.pinned_names.contains(name) {
+            self.pinned.arc()
+        } else {
+            self.model.arc()
+        }
+    }
+
     fn matvec(&mut self, name: &str, x: &[f32]) -> Result<Vec<f32>, InferenceError> {
         let meta = self.model.tensor_meta(name)?;
+        let source = self.weight_arc(name);
         let (out, stats) = if self.legacy_exec {
             run_matvec_stats_parallel(
-                self.model.source(),
+                &*source,
                 &mut self.planner,
                 self.mvp.buffers(),
                 &MatVecEndpoint,
@@ -317,7 +386,7 @@ impl LlamaRuntime {
             )
         } else {
             self.mvp
-                .run_matvec_one(&mut self.planner, self.model.arc(), &meta, x)
+                .run_matvec_one(&mut self.planner, source, &meta, x)
         }
         .map_err(InferenceError::from)?;
         self.counters.add_matvec_from(&stats, self.cached);
@@ -330,9 +399,10 @@ impl LlamaRuntime {
         inputs: &[&[f32]],
     ) -> Result<Vec<Vec<f32>>, InferenceError> {
         let meta = self.model.tensor_meta(name)?;
+        let source = self.weight_arc(name);
         let (outs, stats) = if self.legacy_exec {
             run_matvec_batch_stats_parallel(
-                self.model.source(),
+                &*source,
                 &mut self.planner,
                 self.mvp.buffers(),
                 &MatVecEndpoint,
@@ -342,7 +412,7 @@ impl LlamaRuntime {
             )
         } else {
             self.mvp
-                .run_matvec_batch(&mut self.planner, self.model.arc(), &meta, inputs)
+                .run_matvec_batch(&mut self.planner, source, &meta, inputs)
         }
         .map_err(InferenceError::from)?;
         self.counters.add_matvec_from(&stats, self.cached);
@@ -357,8 +427,7 @@ impl LlamaRuntime {
             .ok_or_else(|| AdapterError::UnknownTensor(name.to_string()))?;
         let n = meta.dims.iter().product::<u64>() as usize;
         let mut bytes = vec![0u8; meta.n_bytes as usize];
-        self.model
-            .source()
+        self.weight_arc(name)
             .read_exact_at(meta.offset, &mut bytes)
             .map_err(SliceError::Storage)?;
         decode_values(&bytes, meta.dtype, n, name)
@@ -379,8 +448,7 @@ impl LlamaRuntime {
         // the stored type, not on the f32 working size.
         let row_bytes = meta.dtype.bytes_for(n_embd as u64);
         let mut bytes = vec![0u8; row_bytes as usize];
-        self.model
-            .source()
+        self.weight_arc("token_embd.weight")
             .read_exact_at(meta.offset + token as u64 * row_bytes, &mut bytes)
             .map_err(SliceError::Storage)?;
         decode_values(&bytes, meta.dtype, n_embd, "token_embd.weight")
@@ -1039,7 +1107,7 @@ pub(crate) mod tests {
     pub(crate) fn open_synthetic(tag: &str) -> (std::path::PathBuf, LlamaRuntime, HashMap<String, Vec<f32>>) {
         let p = temp_path(tag);
         let w = write_llama_gguf(&p);
-        let rt = LlamaRuntime::open_with(&p, usize::MAX, 0, false).unwrap();
+        let rt = LlamaRuntime::open_with(&p, usize::MAX, 0, false, u64::MAX).unwrap();
         (p, rt, w)
     }
 
@@ -1072,7 +1140,7 @@ pub(crate) mod tests {
     fn qwen2_metadata_opens_through_the_same_runtime() {
         let p = temp_path("qwen2-arch");
         write_dense_gguf_arch(&p, "qwen2");
-        let rt = LlamaRuntime::open_with(&p, usize::MAX, 0, false).unwrap();
+        let rt = LlamaRuntime::open_with(&p, usize::MAX, 0, false, u64::MAX).unwrap();
         assert_eq!(rt.cfg.layers, LAYERS);
         assert_eq!(rt.cfg.context, CONTEXT);
         std::fs::remove_file(p).ok();
@@ -1209,10 +1277,10 @@ pub(crate) mod tests {
     fn open_with_limits_clamps_the_kv_cache() {
         let p = temp_path("limits");
         write_llama_gguf(&p);
-        let full = LlamaRuntime::open_with(&p, usize::MAX, 0, false).unwrap();
+        let full = LlamaRuntime::open_with(&p, usize::MAX, 0, false, u64::MAX).unwrap();
         assert_eq!(full.kv_context(), CONTEXT);
 
-        let mut rt = LlamaRuntime::open_with(&p, 3, 0, false).unwrap();
+        let mut rt = LlamaRuntime::open_with(&p, 3, 0, false, 0).unwrap();
         assert_eq!(rt.kv_context(), 3);
         let kv_expected = (LAYERS * 3 * rt.cfg.kv_dim() * 2 * 4) as u64;
         assert_eq!(rt.memory_report().kv_state_bytes, kv_expected);
@@ -1222,7 +1290,7 @@ pub(crate) mod tests {
         let err = rt.forward(1, 3).unwrap_err();
         assert!(err.to_string().contains("context limit"), "{err}");
 
-        assert!(LlamaRuntime::open_with(&p, 0, 0, false).is_err());
+        assert!(LlamaRuntime::open_with(&p, 0, 0, false, 0).is_err());
         std::fs::remove_file(&p).ok();
     }
 
