@@ -797,6 +797,16 @@ impl LlamaRuntime {
                 h
             })
             .collect();
+        if tap {
+            for (i, h) in hs.iter().enumerate() {
+                let e: f32 = h.iter().map(|v| v * v).sum();
+                eprintln!(
+                    "tap prefill pos{} final-norm ||h||^2={e:.4} h0..7={:?}",
+                    pos0 + i,
+                    &h[..8]
+                );
+            }
+        }
         let h_refs: Vec<&[f32]> = hs.iter().map(|h| h.as_slice()).collect();
         // Tied-embedding models (Llama 3.2 1B among them) ship no separate
         // output matrix; the token embedding table is the output projection.
