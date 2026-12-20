@@ -16,6 +16,7 @@ use crate::executor::{
 use crate::gguf::{Gguf, TensorType};
 use crate::math;
 use crate::planner::{DType, Planner, TensorMeta};
+use crate::sampling::{enable_default_sampling, Sampling};
 use crate::storage::gguf::{AdapterError, GgufModelSource};
 use crate::tokenizer::Tokenizer;
 use std::io;
@@ -233,6 +234,9 @@ pub struct Qwen3MoeRuntime {
     metadata_bytes: u64,
     pub threads: usize,
     pub cached: bool,
+    /// Temperature / top-p sampling state. `None` keeps pure greedy
+    /// decoding, which unit tests rely on for determinism.
+    pub sampling: Option<Sampling>,
     pub counters: PerfCounters,
 }
 
@@ -446,6 +450,7 @@ impl Qwen3MoeRuntime {
             kv_cache,
             kv_context,
             counters: PerfCounters::default(),
+            sampling: None,
             metadata_bytes,
             threads,
             cached,
@@ -1272,6 +1277,7 @@ impl Qwen3MoeRuntime {
         self.counters.prefill_us += t_prefill.elapsed().as_micros() as u64;
         self.repin_by_frequency();
         let eos = self.tokenizer.eos();
+        let mut recent: Vec<usize> = prompt.to_vec();
         let t_decode = std::time::Instant::now();
         for _ in 0..max_tokens {
             if stop() {
@@ -1280,16 +1286,20 @@ impl Qwen3MoeRuntime {
             let current = logits.as_deref().ok_or_else(|| {
                 InferenceError::Unsupported("empty prompt: nothing to condition on".into())
             })?;
-            let next = current
-                .iter()
-                .enumerate()
-                .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
-                .map(|(i, _)| i)
-                .unwrap();
+            let next = match self.sampling.as_mut() {
+                Some(s) => s.sample(current, &recent),
+                None => current
+                    .iter()
+                    .enumerate()
+                    .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+                    .map(|(i, _)| i)
+                    .unwrap(),
+            };
             if Some(next) == eos || self.tokenizer.is_stop(next) {
                 break;
             }
             out.push(next);
+            recent.push(next);
             logits = Some(self.forward(next, prompt.len() + out.len() - 1)?);
             if out.len() % 32 == 0 {
                 self.repin_by_frequency();
@@ -1304,8 +1314,15 @@ impl Qwen3MoeRuntime {
         self.generate_ids_checked(prompt, max_tokens, &|| false)
     }
 
+    /// Turn on environment-configured sampling unless the caller pinned
+    /// greedy decoding with `STRATUM_GREEDY=1`.
+    pub fn enable_default_sampling(&mut self) {
+        enable_default_sampling(&mut self.sampling);
+    }
+
     /// Encode, generate, decode: the engine's user-visible behaviour.
     pub fn generate(&mut self, prompt: &str, max_tokens: usize) -> Result<String, InferenceError> {
+        enable_default_sampling(&mut self.sampling);
         let ids = self.tokenizer.chat_prompt(prompt);
         let new = self.generate_ids(&ids, max_tokens)?;
         Ok(self.tokenizer.decode(&new))

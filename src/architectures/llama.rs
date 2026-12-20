@@ -15,6 +15,7 @@ use crate::executor::{
 use crate::gguf::Gguf;
 use crate::math;
 use crate::planner::Planner;
+use crate::sampling::{enable_default_sampling, Sampling};
 use crate::storage::gguf::{AdapterError, GgufModelSource};
 use crate::tokenizer::Tokenizer;
 use std::io;
@@ -189,9 +190,13 @@ pub struct LlamaRuntime {
     pub cached: bool,
     /// `STRATUM_LEGACY_EXEC=1`: spawn-per-call execution, for comparison.
     legacy_exec: bool,
+    /// Temperature / top-p sampling state. `None` keeps pure greedy
+    /// decoding, which unit tests rely on for determinism.
+    pub sampling: Option<Sampling>,
     /// Measurements of the planned path, accumulated across forward passes.
     pub counters: PerfCounters,
 }
+
 
 struct KvLayer {
     k: Vec<f32>,
@@ -320,12 +325,20 @@ impl LlamaRuntime {
             metadata_bytes,
             threads,
             cached,
+            sampling: None,
         })
     }
 
     /// How many tokens a prompt encodes to, BOS included (encode adds it).
     pub fn prompt_tokens(&self, prompt: &str) -> usize {
         self.tokenizer.encode(prompt).len()
+    }
+
+    /// Turn on environment-configured sampling unless the caller pinned
+    /// greedy decoding with `STRATUM_GREEDY=1`. Server paths call this
+    /// because they bypass [`Self::generate`].
+    pub fn enable_default_sampling(&mut self) {
+        enable_default_sampling(&mut self.sampling);
     }
 
     /// The context the KV cache was sized for.
@@ -793,6 +806,7 @@ impl LlamaRuntime {
         self.counters.prefill_tokens += prompt.len() as u64;
         self.counters.prefill_us += t_prefill.elapsed().as_micros() as u64;
         let eos = self.tokenizer.eos();
+        let mut recent: Vec<usize> = prompt.to_vec();
         let t_decode = std::time::Instant::now();
         for _ in 0..max_tokens {
             if stop() {
@@ -801,16 +815,20 @@ impl LlamaRuntime {
             let current = logits.as_deref().ok_or_else(|| {
                 InferenceError::Unsupported("empty prompt: nothing to condition on".into())
             })?;
-            let next = current
-                .iter()
-                .enumerate()
-                .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
-                .map(|(i, _)| i)
-                .unwrap();
+            let next = match self.sampling.as_mut() {
+                Some(s) => s.sample(current, &recent),
+                None => current
+                    .iter()
+                    .enumerate()
+                    .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+                    .map(|(i, _)| i)
+                    .unwrap(),
+            };
             if Some(next) == eos || self.tokenizer.is_stop(next) {
                 break;
             }
             out.push(next);
+            recent.push(next);
             logits = Some(self.forward(next, prompt.len() + out.len() - 1)?);
         }
         self.counters.decode_tokens += out.len() as u64;
@@ -822,6 +840,7 @@ impl LlamaRuntime {
     /// `encode` already opens with BOS; adding it again would feed the model
     /// a doubled start-of-text token.
     pub fn generate(&mut self, prompt: &str, max_tokens: usize) -> Result<String, InferenceError> {
+        enable_default_sampling(&mut self.sampling);
         let ids = self.tokenizer.chat_prompt(prompt);
         if std::env::var_os("STRATUM_TOKEN_DEBUG").is_some() {
             eprintln!("prompt ids {ids:?}");

@@ -197,6 +197,7 @@ fn scheduler_loop(runtime: &mut AnyRuntime, rx: &Receiver<Job>, counters: &Mutex
         let started = Instant::now();
         let prompt_tokens = runtime.prompt_tokens(&job.req.prompt) as u64;
         let ids = runtime.tokenizer().encode(&job.req.prompt);
+        runtime.enable_default_sampling();
         let result = runtime.generate_ids_checked(
             &ids,
             job.req.max_tokens,

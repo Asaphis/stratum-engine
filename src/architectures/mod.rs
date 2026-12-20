@@ -191,4 +191,13 @@ impl AnyRuntime {
                 .map_err(|e| e.to_string()),
         }
     }
+
+    /// Turn on environment-configured sampling for runtimes that default to
+    /// greedy. Server request paths call this once per runtime.
+    pub fn enable_default_sampling(&mut self) {
+        match self {
+            Self::Llama(rt) => rt.enable_default_sampling(),
+            Self::Qwen3Moe(rt) => rt.enable_default_sampling(),
+        }
+    }
 }

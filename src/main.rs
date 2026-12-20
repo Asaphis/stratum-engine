@@ -17,6 +17,7 @@ mod json;
 mod model;
 #[allow(dead_code)]
 mod planner;
+mod sampling;
 mod scheduler;
 mod server;
 mod pipeline;
