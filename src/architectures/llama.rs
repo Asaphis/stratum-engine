@@ -373,6 +373,7 @@ impl LlamaRuntime {
 
     fn matvec(&mut self, name: &str, x: &[f32]) -> Result<Vec<f32>, InferenceError> {
         let meta = self.model.tensor_meta(name)?;
+        let pinned = self.pinned_names.contains(name);
         let source = self.weight_arc(name);
         let (out, stats) = if self.legacy_exec {
             run_matvec_stats_parallel(
@@ -389,7 +390,7 @@ impl LlamaRuntime {
                 .run_matvec_one(&mut self.planner, source, &meta, x)
         }
         .map_err(InferenceError::from)?;
-        self.counters.add_matvec_from(&stats, self.cached);
+        self.counters.add_matvec_from(&stats, pinned);
         Ok(out)
     }
 
@@ -399,6 +400,7 @@ impl LlamaRuntime {
         inputs: &[&[f32]],
     ) -> Result<Vec<Vec<f32>>, InferenceError> {
         let meta = self.model.tensor_meta(name)?;
+        let pinned = self.pinned_names.contains(name);
         let source = self.weight_arc(name);
         let (outs, stats) = if self.legacy_exec {
             run_matvec_batch_stats_parallel(
@@ -415,7 +417,7 @@ impl LlamaRuntime {
                 .run_matvec_batch(&mut self.planner, source, &meta, inputs)
         }
         .map_err(InferenceError::from)?;
-        self.counters.add_matvec_from(&stats, self.cached);
+        self.counters.add_matvec_from(&stats, pinned);
         Ok(outs)
     }
 
@@ -786,7 +788,13 @@ impl LlamaRuntime {
     /// a doubled start-of-text token.
     pub fn generate(&mut self, prompt: &str, max_tokens: usize) -> Result<String, InferenceError> {
         let ids = self.tokenizer.chat_prompt(prompt);
+        if std::env::var_os("STRATUM_TOKEN_DEBUG").is_some() {
+            eprintln!("prompt ids {ids:?}");
+        }
         let new = self.generate_ids(&ids, max_tokens)?;
+        if std::env::var_os("STRATUM_TOKEN_DEBUG").is_some() {
+            eprintln!("output ids {new:?}");
+        }
         Ok(self.tokenizer.decode(&new))
     }
 }
