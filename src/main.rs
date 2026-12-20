@@ -839,3 +839,4 @@ fn cmd_info(args: &[String]) -> ExitCode {
         }
     }
 }
+mod decode_pool;

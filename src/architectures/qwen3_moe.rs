@@ -11,6 +11,7 @@
 use crate::accounting::{MemoryReport, PerfCounters};
 use crate::executor::{run_matvec_batch_stats_parallel, run_matvec_groups_stats_parallel, run_matvec_stats_parallel,
     MatVecEndpoint, MatVecGroup, MatVecPool, SliceError, ExecutionEndpoint};
+use crate::decode_pool::{DecodePool, PhaseTensor};
 use crate::gguf::{Gguf, TensorType};
 use crate::math;
 use crate::planner::{DType, Planner, TensorMeta};
@@ -247,6 +248,10 @@ pub struct Qwen3MoeRuntime {
     pub cfg: Qwen3MoeConfig,
     mvp: MatVecPool,
     planner: Planner,
+    /// Resident barrier pool for decode: row-split phases run on every
+    /// core with one wake per phase instead of a dispatch round trip per
+    /// call.
+    pool: DecodePool,
     kv_cache: Vec<KvLayer>,
     kv_context: usize,
     metadata_bytes: u64,
@@ -461,6 +466,7 @@ impl Qwen3MoeRuntime {
             .collect();
         let tile_bytes = 4 * 1024 * 1024;
         let legacy_exec = std::env::var_os("STRATUM_LEGACY_EXEC").is_some();
+        let pool = DecodePool::new(threads.max(2), pinned.arc(), streamed.arc());
         Ok(Self {
             pinned,
             streamed,
@@ -474,6 +480,7 @@ impl Qwen3MoeRuntime {
             mvp: MatVecPool::with_mode(threads.max(1), tile_bytes, legacy_exec)
                 .map_err(|e| InferenceError::Unsupported(format!("buffer pool: {e}")))?,
             planner: Planner::new(tile_bytes as u64),
+            pool,
             kv_cache,
             kv_context,
             counters: PerfCounters::default(),
@@ -843,6 +850,57 @@ impl Qwen3MoeRuntime {
         Ok(out)
     }
 
+    /// Run one decode phase on the barrier pool: build the row-split phase
+    /// from (meta, pinned, input) specs, run it on every core, return one
+    /// output vector per tensor in order.
+    fn pool_phase(
+        &mut self,
+        specs: Vec<(TensorMeta, bool, std::sync::Arc<[f32]>)>,
+    ) -> Result<Vec<Vec<f32>>, InferenceError> {
+        let tensors = specs
+            .into_iter()
+            .map(|(meta, pinned, input)| PhaseTensor { meta, pinned, input })
+            .collect();
+        let phase = self.pool.phase(tensors);
+        let mut counters = std::mem::take(&mut self.counters);
+        let out = self.pool.run(&phase, &mut counters);
+        self.counters = counters;
+        out.map_err(|e| InferenceError::from(SliceError::Compute(e)))
+    }
+
+    /// Several always-active weights against the same input, as one pool
+    /// phase: the same shape as [`Self::matvec_multi`], but every core
+    /// takes a row span of every tensor instead of one thread doing all
+    /// the arithmetic.
+    fn pool_matvec_multi(
+        &mut self,
+        names: &[&str],
+        x: &[f32],
+    ) -> Result<Vec<Vec<f32>>, InferenceError> {
+        let shared: std::sync::Arc<[f32]> = x.to_vec().into();
+        let mut specs = Vec::with_capacity(names.len());
+        for name in names {
+            let meta = self
+                .pinned
+                .tensor_meta(name)
+                .map_err(InferenceError::from)?;
+            specs.push((meta, true, shared.clone()));
+        }
+        self.pool_phase(specs)
+    }
+
+    /// One always-active matvec on the pool: for the output head, whose
+    /// 176 MB dwarfs the phase overhead.
+    fn pool_matvec_one(&mut self, name: &str, x: &[f32]) -> Result<Vec<f32>, InferenceError> {
+        let meta = self
+            .pinned
+            .tensor_meta(name)
+            .map_err(InferenceError::from)?;
+        let shared: std::sync::Arc<[f32]> = x.to_vec().into();
+        let mut outs = self.pool_phase(vec![(meta, true, shared)])?;
+        Ok(outs.remove(0))
+    }
+
     /// Decode's expert jobs run inline on the calling thread through
     /// zero-copy views: measured on the reference server, a dispatch round
     /// trip to the worker pool leaves the workers idle most of the wall
@@ -907,6 +965,31 @@ impl Qwen3MoeRuntime {
         Ok(result)
     }
 
+    /// Decode's expert jobs as one pool phase: every job's slab is a
+    /// tensor in the phase with the job's activation as its input, so the
+    /// gate/up list (or the down list) runs on all cores under one barrier
+    /// instead of job by job on the calling thread.
+    fn run_expert_jobs_pool(
+        &mut self,
+        layer: usize,
+        jobs: &[(usize, usize, Vec<usize>)],
+        inputs: &[Vec<&[f32]>],
+    ) -> Result<Vec<Vec<Vec<f32>>>, InferenceError> {
+        let mut specs: Vec<(TensorMeta, bool, std::sync::Arc<[f32]>)> =
+            Vec::with_capacity(jobs.len());
+        for (i, (kind, expert, _)) in jobs.iter().enumerate() {
+            let pinned = self.expert_pinned[layer][*kind][*expert];
+            let tensor = self.expert_meta(&slab_name(layer, *kind), *expert)?;
+            let input: std::sync::Arc<[f32]> = inputs[i][0].to_vec().into();
+            specs.push((tensor, pinned, input));
+        }
+        Ok(self
+            .pool_phase(specs)?
+            .into_iter()
+            .map(|out| vec![out])
+            .collect())
+    }
+
     /// One expert-slab job list executed as grouped matvecs: jobs are
     /// partitioned by whether the RAM budget pinned their slabs, and each
     /// partition runs as a single grouped call whose tiles are shared by all
@@ -920,7 +1003,7 @@ impl Qwen3MoeRuntime {
         if !PREFILLING.load(std::sync::atomic::Ordering::Relaxed)
             && inputs.iter().all(|ins| ins.len() == 1)
         {
-            return self.run_expert_jobs_inline(layer, jobs, inputs);
+            return self.run_expert_jobs_pool(layer, jobs, inputs);
         }
         let mut classes: [(Vec<usize>, bool); 2] = [(Vec::new(), true), (Vec::new(), false)];
         for (i, (kind, expert, _)) in jobs.iter().enumerate() {
@@ -1173,7 +1256,7 @@ impl Qwen3MoeRuntime {
 
             let mut attn_matvec_us = 0u64;
             let t_m = std::time::Instant::now();
-            let mut qkv = self.matvec_multi(
+            let mut qkv = self.pool_matvec_multi(
                 &[
                     &format!("blk.{layer}.attn_q.weight"),
                     &format!("blk.{layer}.attn_k.weight"),
@@ -1248,7 +1331,8 @@ impl Qwen3MoeRuntime {
             }
 
             let t_m = std::time::Instant::now();
-            let attn_out = self.matvec_inline(&format!("blk.{layer}.attn_output.weight"), &attn)?;
+            let attn_out =
+                self.pool_matvec_one(&format!("blk.{layer}.attn_output.weight"), &attn)?;
             attn_matvec_us += t_m.elapsed().as_micros() as u64;
             ATTN_MATVEC_US.fetch_add(attn_matvec_us, std::sync::atomic::Ordering::Relaxed);
             for (xi, ai) in x.iter_mut().zip(attn_out.iter()) {
@@ -1293,9 +1377,9 @@ impl Qwen3MoeRuntime {
         }
         // Qwen3-MoE ships an untied output head.
         if self.pinned.tensor_info("output.weight").is_some() {
-            self.matvec("output.weight", &h)
+            self.pool_matvec_one("output.weight", &h)
         } else {
-            self.matvec("token_embd.weight", &h)
+            self.pool_matvec_one("token_embd.weight", &h)
         }
     }
 
