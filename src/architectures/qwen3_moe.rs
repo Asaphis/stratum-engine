@@ -526,9 +526,13 @@ impl Qwen3MoeRuntime {
                     self.expert_pinned[layer][kind][e] = want;
                     let offset = t.offset + e as u64 * slab;
                     if want {
+                        // Demoted slabs keep their pages: the streamed tier
+                        // shares this page cache, so a slab the kernel can
+                        // still hold costs a memory read when it is routed,
+                        // and only a genuinely evicted one faults from
+                        // storage. Dropping it here would re-fault ~100 MB
+                        // every token.
                         self.pinned.advise_willneed(offset, slab);
-                    } else {
-                        self.pinned.advise_dontneed(offset, slab);
                     }
                 }
             }
@@ -721,6 +725,37 @@ impl Qwen3MoeRuntime {
             x,
             true,
         )
+    }
+
+    /// Several always-active weights against the same input, as one grouped
+    /// dispatch: the projections of one attention block (q, k, v) share the
+    /// normalized hidden state, so one work list covers all three and the
+    /// per-call dispatch latency is paid once, not per projection.
+    fn matvec_multi(
+        &mut self,
+        names: &[&str],
+        x: &[f32],
+    ) -> Result<Vec<Vec<f32>>, InferenceError> {
+        let mut groups: Vec<MatVecGroup> = Vec::with_capacity(names.len());
+        for name in names {
+            let tensor = self
+                .pinned
+                .tensor_meta(name)
+                .map_err(InferenceError::from)?;
+            groups.push(MatVecGroup {
+                tensor,
+                inputs: vec![x],
+            });
+        }
+        let outs = Self::groups_matvec_on(
+            &mut self.planner,
+            &self.mvp,
+            &mut self.counters,
+            &self.pinned,
+            &groups,
+            true,
+        )?;
+        Ok(outs.into_iter().map(|mut o| std::mem::take(&mut o[0])).collect())
     }
 
     /// Batched matvec against an always-active weight: one tile read,
@@ -1001,14 +1036,18 @@ impl Qwen3MoeRuntime {
 
             let mut attn_matvec_us = 0u64;
             let t_m = std::time::Instant::now();
-            let mut q = self.matvec(&format!("blk.{layer}.attn_q.weight"), &h)?;
+            let mut qkv = self.matvec_multi(
+                &[
+                    &format!("blk.{layer}.attn_q.weight"),
+                    &format!("blk.{layer}.attn_k.weight"),
+                    &format!("blk.{layer}.attn_v.weight"),
+                ],
+                &h,
+            )?;
             attn_matvec_us += t_m.elapsed().as_micros() as u64;
-            let t_m = std::time::Instant::now();
-            let mut k = self.matvec(&format!("blk.{layer}.attn_k.weight"), &h)?;
-            attn_matvec_us += t_m.elapsed().as_micros() as u64;
-            let t_m = std::time::Instant::now();
-            let v = self.matvec(&format!("blk.{layer}.attn_v.weight"), &h)?;
-            attn_matvec_us += t_m.elapsed().as_micros() as u64;
+            let mut q = std::mem::take(&mut qkv[0]);
+            let mut k = std::mem::take(&mut qkv[1]);
+            let v = std::mem::take(&mut qkv[2]);
 
             {
                 let q_norm = self.vector(&format!("blk.{layer}.attn_q_norm.weight"))?;
