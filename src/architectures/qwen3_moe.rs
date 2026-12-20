@@ -1327,6 +1327,19 @@ impl Qwen3MoeRuntime {
         let new = self.generate_ids(&ids, max_tokens)?;
         Ok(self.tokenizer.decode(&new))
     }
+
+    /// Generation over the raw prompt text with no chat template: encode,
+    /// generate, decode.
+    pub fn generate_raw(
+        &mut self,
+        prompt: &str,
+        max_tokens: usize,
+    ) -> Result<String, InferenceError> {
+        enable_default_sampling(&mut self.sampling);
+        let ids = self.tokenizer.encode(prompt);
+        let new = self.generate_ids(&ids, max_tokens)?;
+        Ok(self.tokenizer.decode(&new))
+    }
 }
 
 #[cfg(test)]

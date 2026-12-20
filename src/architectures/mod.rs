@@ -176,6 +176,13 @@ impl AnyRuntime {
         }
     }
 
+    pub fn generate_raw(&mut self, prompt: &str, max_tokens: usize) -> Result<String, String> {
+        match self {
+            Self::Llama(rt) => rt.generate_raw(prompt, max_tokens).map_err(|e| e.to_string()),
+            Self::Qwen3Moe(rt) => rt.generate_raw(prompt, max_tokens).map_err(|e| e.to_string()),
+        }
+    }
+
     pub fn generate_ids_checked(
         &mut self,
         prompt: &[usize],

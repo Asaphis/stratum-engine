@@ -76,6 +76,11 @@ impl LlamaConfig {
     }
 }
 
+/// Tap gate: layer 0 by default, every layer under `STRATUM_TAP_ALL`.
+fn tap_layer(tap: bool, tap_all: bool, layer: usize) -> bool {
+    tap && (layer == 0 || tap_all)
+}
+
 /// Why running the model failed.
 #[derive(Debug)]
 pub enum InferenceError {
@@ -483,6 +488,7 @@ impl LlamaRuntime {
             )));
         }
         let tap = std::env::var_os("STRATUM_TAP").is_some();
+        let tap_all = tap && std::env::var_os("STRATUM_TAP_ALL").is_some();
         let mut x = self.embedding(token)?;
         if tap {
             let e: f32 = x.iter().map(|v| v * v).sum();
@@ -495,10 +501,10 @@ impl LlamaRuntime {
             let mut h = x.clone();
             let w = self.vector(&format!("blk.{layer}.attn_norm.weight"))?;
             math::rms_norm(&mut h, &w, cfg.rms_eps);
-            if tap && layer == 0 {
+            if tap_layer(tap, tap_all, layer) {
                 let e: f32 = h.iter().map(|v| v * v).sum();
                 eprintln!(
-                    "tap L0 after attn_norm ||h||^2={e:.4} h0={:?} w0..7={:?} h0..7={:?}",
+                    "tap L{layer} after attn_norm ||h||^2={e:.4} h0={:?} w0..7={:?} h0..7={:?}",
                     h[0],
                     &w[..8.min(w.len())],
                     &h[..8]
@@ -508,11 +514,11 @@ impl LlamaRuntime {
             let mut q = self.matvec(&format!("blk.{layer}.attn_q.weight"), &h)?;
             let mut k = self.matvec(&format!("blk.{layer}.attn_k.weight"), &h)?;
             let v = self.matvec(&format!("blk.{layer}.attn_v.weight"), &h)?;
-            if tap && layer == 0 {
+            if tap_layer(tap, tap_all, layer) {
                 let eq: f32 = q.iter().map(|v| v * v).sum();
                 let ek: f32 = k.iter().map(|v| v * v).sum();
                 let ev: f32 = v.iter().map(|v| v * v).sum();
-                eprintln!("tap L0 q={eq:.4} k={ek:.4} v={ev:.4} q0={:?} k0={:?}", q[0], k[0]);
+                eprintln!("tap L{layer} q={eq:.4} k={ek:.4} v={ev:.4} q0={:?} k0={:?}", q[0], k[0]);
             }
 
             for head in 0..cfg.n_heads {
@@ -569,10 +575,10 @@ impl LlamaRuntime {
             for (xi, ai) in x.iter_mut().zip(attn_out.iter()) {
                 *xi += ai;
             }
-            if tap && layer == 0 {
+            if tap_layer(tap, tap_all, layer) {
                 let ea: f32 = attn.iter().map(|v| v * v).sum();
                 let ex: f32 = x.iter().map(|v| v * v).sum();
-                eprintln!("tap L0 attn ||a||^2={ea:.4} after-resid ||x||^2={ex:.4}");
+                eprintln!("tap L{layer} attn ||a||^2={ea:.4} after-resid ||x||^2={ex:.4}");
             }
 
             let mut h2 = x.clone();
@@ -591,9 +597,9 @@ impl LlamaRuntime {
             for (xi, di) in x.iter_mut().zip(down.iter()) {
                 *xi += di;
             }
-            if tap && layer == 0 {
+            if tap_layer(tap, tap_all, layer) {
                 let ex: f32 = x.iter().map(|v| v * v).sum();
-                eprintln!("tap L0 after ffn ||x||^2={ex:.4} x0={:?}", x[0]);
+                eprintln!("tap L{layer} after ffn ||x||^2={ex:.4} x0={:?}", x[0]);
             }
         }
 
@@ -845,6 +851,25 @@ impl LlamaRuntime {
     pub fn generate(&mut self, prompt: &str, max_tokens: usize) -> Result<String, InferenceError> {
         enable_default_sampling(&mut self.sampling);
         let ids = self.tokenizer.chat_prompt(prompt);
+        if std::env::var_os("STRATUM_TOKEN_DEBUG").is_some() {
+            eprintln!("prompt ids {ids:?}");
+        }
+        let new = self.generate_ids(&ids, max_tokens)?;
+        if std::env::var_os("STRATUM_TOKEN_DEBUG").is_some() {
+            eprintln!("output ids {new:?}");
+        }
+        Ok(self.tokenizer.decode(&new))
+    }
+
+    /// Generation over the raw prompt text with no chat template: encode,
+    /// generate, decode.
+    pub fn generate_raw(
+        &mut self,
+        prompt: &str,
+        max_tokens: usize,
+    ) -> Result<String, InferenceError> {
+        enable_default_sampling(&mut self.sampling);
+        let ids = self.tokenizer.encode(prompt);
         if std::env::var_os("STRATUM_TOKEN_DEBUG").is_some() {
             eprintln!("prompt ids {ids:?}");
         }

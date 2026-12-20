@@ -402,7 +402,12 @@ fn cmd_infer(args: &[String]) -> ExitCode {
     println!();
 
     let start = std::time::Instant::now();
-    let out = match rt.generate(&prompt, max_tokens) {
+    let raw = has_flag(args, "--raw");
+    let out = match if raw {
+        rt.generate_raw(&prompt, max_tokens)
+    } else {
+        rt.generate(&prompt, max_tokens)
+    } {
         Ok(out) => out,
         Err(e) => {
             eprintln!("inference failed: {e}");
