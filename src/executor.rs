@@ -199,6 +199,33 @@ impl ExecutionEndpoint for MatVecEndpoint {
             let tile_row_bytes =
                 op.dtype.row_bytes(tile.cols).map_err(ComputeError::BlockGeometry)? as usize;
             if tile_bytes.len() == tile.rows as usize * tile_row_bytes {
+                // Q4_K/Q6_K go through the q8_K-activation integer kernels:
+                // the activation is quantized once per tile and every row
+                // then runs as int8 maddubs, matching llama.cpp's CPU
+                // arithmetic. Ragged column geometries fall back to the
+                // f32-activation kernels below.
+                let block_aligned = tile.cols % 256 == 0 && tile.col_begin % 256 == 0;
+                if block_aligned && matches!(op.dtype, crate::planner::DType::Q4K | crate::planner::DType::Q6K) {
+                    let act = crate::simd::quantize_q8_k(x);
+                    let block0 = (tile.col_begin / 256) as usize;
+                    for r in 0..tile.rows as usize {
+                        let row = tile.row_begin as usize + r;
+                        let base = r * tile_row_bytes;
+                        acc[row] += match op.dtype {
+                            crate::planner::DType::Q4K => crate::simd::dot_q4_k_q8k(
+                                &tile_bytes[base..base + tile_row_bytes],
+                                &act,
+                                block0,
+                            ),
+                            _ => crate::simd::dot_q6_k_q8k(
+                                &tile_bytes[base..base + tile_row_bytes],
+                                &act,
+                                block0,
+                            ),
+                        };
+                    }
+                    return Ok(());
+                }
                 let pre = crate::simd::PreSums::new(x);
                 for r in 0..tile.rows as usize {
                     let row = tile.row_begin as usize + r;
@@ -1492,7 +1519,10 @@ mod tests {
         let expected = reference_matvec(&values, rows, cols, &x);
         let y = run_matvec(&src, &mut planner, &pool, &MatVecEndpoint, &meta, &x).unwrap();
         for (a, b) in y.iter().zip(expected.iter()) {
-            assert!((a - b).abs() < 1e-2, "{a} vs {b}");
+            // Q4_K rows now run through the q8_K-activation kernels, whose
+            // per-256-block activation rounding moves the sum by up to a few
+            // percent of its magnitude on these structured weights.
+            assert!((a - b).abs() < 2e-2 * b.abs().max(1.0), "{a} vs {b}");
         }
         assert_eq!(pool.counters().live_leases, 0);
     }

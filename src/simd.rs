@@ -307,7 +307,283 @@ unsafe fn dot_q6_k_avx2(row: &[u8], x: &[f32]) -> f32 {
     total as f32
 }
 
-// --- tests -----------------------------------------------------------------
+// --- q8_K-activation integer dots -------------------------------------------
+//
+// The f32-activation kernels above widen quants to f32 and run a horizontal
+// sum per 16 elements. These kernels instead quantize the activation vector
+// once per matvec to ggml's q8_K layout (one f32 scale per 256-element
+// block, int8 values, per-16 sums) and walk the packed weight blocks with
+// integer maddubs/madd pipelines, reducing horizontally only once per row.
+// This is the same arithmetic llama.cpp's CPU backend performs, so results
+// move toward llama.cpp's numerics: dot products carry a ~2^-8 relative
+// activation-quantization error instead of being exact in f32.
+
+/// One quantized activation row: ggml's `block_q8_K`, flattened.
+pub struct ActQ8K {
+    /// `blocks * 256` int8 values; block b's values start at `b * 256`.
+    pub qs: Vec<i8>,
+    /// One scale per 256-element block.
+    pub d: Vec<f32>,
+    /// `blocks * 16` sums of 16 consecutive int8 values per block.
+    pub bsums: Vec<i16>,
+}
+
+/// Quantize a whole activation vector to q8_K. Requires a multiple of 256
+/// elements; callers fall back to the f32-activation kernels otherwise.
+pub fn quantize_q8_k(x: &[f32]) -> ActQ8K {
+    assert!(x.len() % 256 == 0, "q8_K needs a multiple of 256 elements");
+    let blocks = x.len() / 256;
+    let mut qs = vec![0i8; blocks * 256];
+    let mut d = vec![0f32; blocks];
+    let mut bsums = vec![0i16; blocks * 16];
+    for b in 0..blocks {
+        let xb = &x[b * 256..(b + 1) * 256];
+        let mut amax = 0f32;
+        let mut max = 0f32;
+        for &v in xb {
+            let a = v.abs();
+            if a > amax {
+                amax = a;
+                max = v;
+            }
+        }
+        if amax == 0.0 {
+            continue;
+        }
+        let iscale = -127.0f32 / max;
+        let q = &mut qs[b * 256..(b + 1) * 256];
+        for (qj, &xj) in q.iter_mut().zip(xb.iter()) {
+            *qj = nearest_int(iscale * xj).min(127) as i8;
+        }
+        for j in 0..16 {
+            let sum: i32 = q[j * 16..j * 16 + 16].iter().map(|&v| v as i32).sum();
+            bsums[b * 16 + j] = sum as i16;
+        }
+        d[b] = 1.0 / iscale;
+    }
+    ActQ8K { qs, d, bsums }
+}
+
+/// Round to nearest (even), the magic-number trick ggml uses.
+fn nearest_int(fval: f32) -> i32 {
+    (fval + 12582912.0f32) as i32 - 12582912
+}
+
+/// Full row dot against a q8_K-quantized activation. `block0` is the row's
+/// first 256-element activation block (nonzero only when a tile starts
+/// mid-tensor, which whole-row tiles never do).
+pub fn dot_q4_k_q8k(row: &[u8], act: &ActQ8K, block0: usize) -> f32 {
+    debug_assert!(available());
+    unsafe { dot_q4_k_q8k_avx2(row, act, block0) }
+}
+
+/// The Q6_K variant.
+pub fn dot_q6_k_q8k(row: &[u8], act: &ActQ8K, block0: usize) -> f32 {
+    debug_assert!(available());
+    unsafe { dot_q6_k_q8k_avx2(row, act, block0) }
+}
+
+/// ggml's `get_scale_shuffle_k4` table, built to the same definition:
+/// row `i` interleaves the two scale bytes `2i` and `2i+1` across 32 lanes.
+const fn build_k4_shuffle() -> [u8; 256] {
+    let mut t = [0u8; 256];
+    let mut i = 0;
+    while i < 8 {
+        let mut k = 0;
+        while k < 32 {
+            t[i * 32 + k] = (2 * i + (k % 2)) as u8;
+            k += 1;
+        }
+        i += 1;
+    }
+    t
+}
+
+/// ggml's `get_scale_shuffle` table: row `i` is eight copies of byte `2i`
+/// then eight copies of byte `2i+1`.
+const fn build_shuffle() -> [u8; 128] {
+    let mut t = [0u8; 128];
+    let mut i = 0;
+    while i < 8 {
+        let mut k = 0;
+        while k < 16 {
+            t[i * 16 + k] = (2 * i + (k / 8)) as u8;
+            k += 1;
+        }
+        i += 1;
+    }
+    t
+}
+
+static K4_SHUFFLE: [u8; 256] = build_k4_shuffle();
+static K_SHUFFLE: [u8; 128] = build_shuffle();
+
+#[target_feature(enable = "avx2")]
+unsafe fn scale_shuffle_k4(i: usize) -> __m256i {
+    _mm256_loadu_si256(K4_SHUFFLE.as_ptr().add(i * 32) as *const __m256i)
+}
+
+#[target_feature(enable = "avx2")]
+unsafe fn scale_shuffle(i: usize) -> __m128i {
+    _mm_loadu_si128(K_SHUFFLE.as_ptr().add(i * 16) as *const __m128i)
+}
+
+/// Q4_K row dot with q8_K activations. Port of ggml's
+/// `ggml_vec_dot_q4_K_q8_k` AVX2 path (MIT): scales and mins decoded with
+/// the utmp bit layout, four 64-element maddubs rounds per block, mins
+/// folded through the per-16 activation sums.
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_q4_k_q8k_avx2(row: &[u8], act: &ActQ8K, block0: usize) -> f32 {
+    const KMASK1: u32 = 0x3f3f3f3f;
+    const KMASK2: u32 = 0x0f0f0f0f;
+    const KMASK3: u32 = 0x03030303;
+    let nb = row.len() / 144;
+    let m4 = _mm256_set1_epi8(0xF);
+    let mut acc = _mm256_setzero_ps();
+    let mut acc_m = _mm_setzero_ps();
+    for i in 0..nb {
+        let blk = &row[i * 144..i * 144 + 144];
+        let yd = act.d[block0 + i];
+        let d = yd * math::f16_to_f32_one(u16::from_le_bytes([blk[0], blk[1]]));
+        let dmin = -yd * math::f16_to_f32_one(u16::from_le_bytes([blk[2], blk[3]]));
+        let utmp: [u32; 4] = [
+            u32::from_le_bytes(blk[4..8].try_into().unwrap()),
+            u32::from_le_bytes(blk[8..12].try_into().unwrap()),
+            u32::from_le_bytes(blk[12..16].try_into().unwrap()),
+            0,
+        ];
+        let mut utmp = utmp;
+        utmp[3] = ((utmp[2] >> 4) & KMASK2) | (((utmp[1] >> 6) & KMASK3) << 4);
+        let uaux = utmp[1] & KMASK1;
+        utmp[1] = (utmp[2] & KMASK2) | (((utmp[0] >> 6) & KMASK3) << 4);
+        utmp[2] = uaux;
+        utmp[0] &= KMASK1;
+
+        let mins_and_scales = _mm256_cvtepu8_epi16(_mm_set_epi32(
+            utmp[3] as i32,
+            utmp[2] as i32,
+            utmp[1] as i32,
+            utmp[0] as i32,
+        ));
+        let q8sums = _mm256_loadu_si256(act.bsums.as_ptr().add((block0 + i) * 16) as *const __m256i);
+        let q8s = _mm_hadd_epi16(
+            _mm256_extracti128_si256(q8sums, 0),
+            _mm256_extracti128_si256(q8sums, 1),
+        );
+        let prod = _mm_madd_epi16(_mm256_extracti128_si256(mins_and_scales, 1), q8s);
+        acc_m = _mm_fmadd_ps(_mm_set1_ps(dmin), _mm_cvtepi32_ps(prod), acc_m);
+
+        let sc128 = _mm256_extracti128_si256(mins_and_scales, 0);
+        let scales = _mm256_inserti128_si256(_mm256_castsi128_si256(sc128), sc128, 1);
+
+        let mut sumi = _mm256_setzero_si256();
+        let mut q4 = blk.as_ptr().add(16);
+        let mut q8 = act.qs.as_ptr().add((block0 + i) * 256);
+        for j in 0..4usize {
+            let scale_l = _mm256_shuffle_epi8(scales, scale_shuffle_k4(2 * j));
+            let scale_h = _mm256_shuffle_epi8(scales, scale_shuffle_k4(2 * j + 1));
+            let q4bits = _mm256_loadu_si256(q4 as *const __m256i);
+            q4 = q4.add(32);
+            let q4l = _mm256_and_si256(q4bits, m4);
+            let q4h = _mm256_and_si256(_mm256_srli_epi16(q4bits, 4), m4);
+            let q8l = _mm256_loadu_si256(q8 as *const __m256i);
+            q8 = q8.add(32);
+            let p16l = _mm256_madd_epi16(scale_l, _mm256_maddubs_epi16(q4l, q8l));
+            let q8h = _mm256_loadu_si256(q8 as *const __m256i);
+            q8 = q8.add(32);
+            let p16h = _mm256_madd_epi16(scale_h, _mm256_maddubs_epi16(q4h, q8h));
+            sumi = _mm256_add_epi32(sumi, _mm256_add_epi32(p16l, p16h));
+        }
+        acc = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(sumi), acc);
+    }
+    let acc_m2 = _mm_add_ps(acc_m, _mm_movehl_ps(acc_m, acc_m));
+    let acc_m3 = _mm_add_ss(acc_m2, _mm_movehdup_ps(acc_m2));
+    hsum(acc) + _mm_cvtss_f32(acc_m3)
+}
+
+/// Q6_K row dot with q8_K activations. Port of ggml's `ggml_vec_dot_q6_K_q8_K`
+/// AVX2 path (MIT): signed per-16 scales folded through the activation sums
+/// (the `q8sclsub` term), unsigned 6-bit quants times signed int8.
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_q6_k_q8k_avx2(row: &[u8], act: &ActQ8K, block0: usize) -> f32 {
+    let nb = row.len() / 210;
+    let m3 = _mm256_set1_epi8(3);
+    let m15 = _mm256_set1_epi8(15);
+    let m12 = _mm256_set1_epi8(12);
+    let m48 = _mm256_set1_epi8(48);
+    let mc0 = _mm256_set1_epi8(-64);
+    let mut acc = _mm256_setzero_ps();
+    for i in 0..nb {
+        let blk = &row[i * 210..i * 210 + 210];
+        let d = act.d[block0 + i] * math::f16_to_f32_one(u16::from_le_bytes([blk[208], blk[209]]));
+        let q8sums =
+            _mm256_loadu_si256(act.bsums.as_ptr().add((block0 + i) * 16) as *const __m256i);
+        let scales = _mm_loadu_si128(blk.as_ptr().add(192) as *const __m128i);
+        let scales_16 = _mm256_cvtepi8_epi16(scales);
+        let q8sclsub = _mm256_slli_epi32(_mm256_madd_epi16(q8sums, scales_16), 5);
+
+        let mut sumi = _mm256_setzero_si256();
+        let mut q4 = blk.as_ptr();
+        let mut qh = blk.as_ptr().add(128);
+        let mut q8 = act.qs.as_ptr().add((block0 + i) * 256);
+        let mut is = 0usize;
+        for _j in 0..2usize {
+            let q4bits1 = _mm256_loadu_si256(q4 as *const __m256i);
+            q4 = q4.add(32);
+            let q4bits2 = _mm256_loadu_si256(q4 as *const __m256i);
+            q4 = q4.add(32);
+            let q4bits_h = _mm256_loadu_si256(qh as *const __m256i);
+            qh = qh.add(32);
+
+            let q4h_0 = _mm256_slli_epi16(_mm256_and_si256(q4bits_h, m3), 4);
+            let q4h_1 = _mm256_slli_epi16(_mm256_and_si256(q4bits_h, m12), 2);
+            let q4h_2 = _mm256_and_si256(q4bits_h, m48);
+            let q4h_3 = _mm256_srli_epi16(_mm256_and_si256(q4bits_h, mc0), 2);
+
+            let q4_0 = _mm256_or_si256(_mm256_and_si256(q4bits1, m15), q4h_0);
+            let q4_1 = _mm256_or_si256(_mm256_and_si256(q4bits2, m15), q4h_1);
+            let q4_2 = _mm256_or_si256(
+                _mm256_and_si256(_mm256_srli_epi16(q4bits1, 4), m15),
+                q4h_2,
+            );
+            let q4_3 = _mm256_or_si256(
+                _mm256_and_si256(_mm256_srli_epi16(q4bits2, 4), m15),
+                q4h_3,
+            );
+
+            let q8_0 = _mm256_loadu_si256(q8 as *const __m256i);
+            q8 = q8.add(32);
+            let q8_1 = _mm256_loadu_si256(q8 as *const __m256i);
+            q8 = q8.add(32);
+            let q8_2 = _mm256_loadu_si256(q8 as *const __m256i);
+            q8 = q8.add(32);
+            let q8_3 = _mm256_loadu_si256(q8 as *const __m256i);
+            q8 = q8.add(32);
+
+            let mut p16_0 = _mm256_maddubs_epi16(q4_0, q8_0);
+            let mut p16_1 = _mm256_maddubs_epi16(q4_1, q8_1);
+            let mut p16_2 = _mm256_maddubs_epi16(q4_2, q8_2);
+            let mut p16_3 = _mm256_maddubs_epi16(q4_3, q8_3);
+
+            let scale_0 = _mm_shuffle_epi8(scales, scale_shuffle(is));
+            let scale_1 = _mm_shuffle_epi8(scales, scale_shuffle(is + 1));
+            let scale_2 = _mm_shuffle_epi8(scales, scale_shuffle(is + 2));
+            let scale_3 = _mm_shuffle_epi8(scales, scale_shuffle(is + 3));
+            is += 4;
+
+            p16_0 = _mm256_madd_epi16(_mm256_cvtepi8_epi16(scale_0), p16_0);
+            p16_1 = _mm256_madd_epi16(_mm256_cvtepi8_epi16(scale_1), p16_1);
+            p16_2 = _mm256_madd_epi16(_mm256_cvtepi8_epi16(scale_2), p16_2);
+            p16_3 = _mm256_madd_epi16(_mm256_cvtepi8_epi16(scale_3), p16_3);
+
+            sumi = _mm256_add_epi32(sumi, _mm256_add_epi32(p16_0, p16_1));
+            sumi = _mm256_add_epi32(sumi, _mm256_add_epi32(p16_2, p16_3));
+        }
+        sumi = _mm256_sub_epi32(sumi, q8sclsub);
+        acc = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(sumi), acc);
+    }
+    hsum(acc)
+}
 
 #[cfg(test)]
 mod tests {
@@ -351,6 +627,100 @@ mod tests {
         let bits = f16_bits(value).to_le_bytes();
         bytes[at] = bits[0];
         bytes[at + 1] = bits[1];
+    }
+
+    #[test]
+    fn avx2_q8k_dots_match_the_scalar_references() {
+        if !available() {
+            return;
+        }
+        // Two assertions per kernel. Against `ref_q8` — the exact value the
+        // quantized activation defines — the kernel must be tight: any real
+        // bug shows there. Against the f32-activation reference only a loose
+        // bound holds, because q8_K stores one scale per 256 elements and
+        // these random inputs cancel hard enough to amplify the format's
+        // inherent ~2^-8 activation error to a few percent of the dot.
+        for trial in 0..4u64 {
+            // Q4_K
+            let n = 512;
+            let mut row = rand_bytes(300 + trial, 144 * (n / 256));
+            for b in 0..n / 256 {
+                set_f16(&mut row, b * 144, 0.5);
+                set_f16(&mut row, b * 144 + 2, 0.25);
+            }
+            let x = rand_x(400 + trial, n);
+            let act = quantize_q8_k(&x);
+            let mut v = vec![0f32; n];
+            math::dequant_q4_k(&row, &mut v);
+            let reference: f32 = v.iter().zip(x.iter()).map(|(w, xi)| w * xi).sum();
+            let ref_q8: f32 = v
+                .chunks(256)
+                .enumerate()
+                .map(|(b, ch)| {
+                    ch.iter()
+                        .zip(act.qs[b * 256..].iter())
+                        .map(|(w, q)| w * act.d[b] * *q as f32)
+                        .sum::<f32>()
+                })
+                .sum();
+            let mag: f32 = v.iter().zip(x.iter()).map(|(w, xi)| (w * xi).abs()).sum();
+            let got = dot_q4_k_q8k(&row, &act, 0);
+            assert!(
+                (got - ref_q8).abs() < 1e-3 * ref_q8.abs().max(1.0),
+                "q4_k q8k trial {trial}: {got} vs quantized-exact {ref_q8}"
+            );
+            assert!(
+                (got - reference).abs() < 0.02 * mag,
+                "q4_k q8k trial {trial}: {got} vs f32 reference {reference} (magnitude {mag})"
+            );
+
+            // Q6_K
+            let mut row = rand_bytes(700 + trial, 210 * (n / 256));
+            for b in 0..n / 256 {
+                set_f16(&mut row, b * 210 + 208, 0.125);
+            }
+            let x = rand_x(800 + trial, n);
+            let act = quantize_q8_k(&x);
+            let mut v = vec![0f32; n];
+            math::dequant_q6_k(&row, &mut v);
+            let reference: f32 = v.iter().zip(x.iter()).map(|(w, xi)| w * xi).sum();
+            let ref_q8: f32 = v
+                .chunks(256)
+                .enumerate()
+                .map(|(b, ch)| {
+                    ch.iter()
+                        .zip(act.qs[b * 256..].iter())
+                        .map(|(w, q)| w * act.d[b] * *q as f32)
+                        .sum::<f32>()
+                })
+                .sum();
+            let mag: f32 = v.iter().zip(x.iter()).map(|(w, xi)| (w * xi).abs()).sum();
+            let got = dot_q6_k_q8k(&row, &act, 0);
+            assert!(
+                (got - ref_q8).abs() < 1e-3 * ref_q8.abs().max(1.0),
+                "q6_k q8k trial {trial}: {got} vs quantized-exact {ref_q8}"
+            );
+            assert!(
+                (got - reference).abs() < 0.02 * mag,
+                "q6_k q8k trial {trial}: {got} vs f32 reference {reference} (magnitude {mag})"
+            );
+        }
+    }
+
+    #[test]
+    fn q8k_quantization_matches_its_definition() {
+        let x: Vec<f32> = (0..256).map(|i| ((i % 13) as f32 - 6.0) * 0.5).collect();
+        let act = quantize_q8_k(&x);
+        let amax = x.iter().fold(0f32, |m, v| m.max(v.abs()));
+        assert!((act.d[0] - amax / 127.0).abs() < 1e-6 * amax);
+        for (j, &q) in act.qs.iter().enumerate() {
+            let approx = (act.d[0] * q as f32 - x[j]).abs();
+            assert!(approx <= act.d[0] * 0.5 + 1e-4, "element {j}: {approx}");
+        }
+        for j in 0..16 {
+            let sum: i32 = act.qs[j * 16..j * 16 + 16].iter().map(|&v| v as i32).sum();
+            assert_eq!(act.bsums[j] as i32, sum);
+        }
     }
 
     #[test]
@@ -490,5 +860,44 @@ mod bench {
             (iters * rows * 210 * 64) as f64 / dt / 1e9,
             sink
         );
+        let act = quantize_q8_k(&x);
+        let t = std::time::Instant::now();
+        let mut sink = 0f32;
+        for _ in 0..iters {
+            for r in 0..rows {
+                sink += dot_q4_k_q8k(
+                    &row_q4[r * 144 * 64..(r + 1) * 144 * 64],
+                    &act,
+                    r * 64,
+                );
+            }
+        }
+        let dt = t.elapsed().as_secs_f64();
+        println!(
+            "q4_k q8k: {:.2} G elem/s, {:.2} GB/s of packed weights, sink {}",
+            elems as f64 / dt / 1e9,
+            (iters * rows * 144 * 64) as f64 / dt / 1e9,
+            sink
+        );
+        let t = std::time::Instant::now();
+        let mut sink = 0f32;
+        for _ in 0..iters {
+            for r in 0..rows {
+                sink += dot_q6_k_q8k(
+                    &row_q6[r * 210 * 64..(r + 1) * 210 * 64],
+                    &act,
+                    r * 64,
+                );
+            }
+        }
+        let dt = t.elapsed().as_secs_f64();
+        println!(
+            "q6_k q8k: {:.2} G elem/s, {:.2} GB/s of packed weights, sink {}",
+            elems as f64 / dt / 1e9,
+            (iters * rows * 210 * 64) as f64 / dt / 1e9,
+            sink
+        );
     }
 }
+
+
