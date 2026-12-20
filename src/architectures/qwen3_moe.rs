@@ -748,15 +748,38 @@ impl Qwen3MoeRuntime {
                 inputs: vec![x],
             });
         }
-        let outs = Self::groups_matvec_on(
-            &mut self.planner,
-            &self.mvp,
-            &mut self.counters,
-            &self.pinned,
-            &groups,
-            true,
-        )?;
-        Ok(outs.into_iter().map(|mut o| std::mem::take(&mut o[0])).collect())
+        let mut outs: Vec<Vec<f32>> = Vec::with_capacity(groups.len());
+        for group in &groups {
+            let source_len = self
+                .pinned
+                .source()
+                .len()
+                .map_err(|e| InferenceError::from(SliceError::Storage(e)))?;
+            let op = self
+                .planner
+                .plan_matvec_for_threads(&group.tensor, source_len, self.mvp.threads())
+                .map_err(|e| InferenceError::from(SliceError::Plan(e)))?;
+            let mut out = vec![0f32; op.output_elements as usize];
+            let inline_bytes: u64 = op.tiles.iter().map(|t| t.range.len).sum();
+            self.counters.add_inline_matvec(op.tiles.len() as u64, inline_bytes, true);
+            for tile in &op.tiles {
+                let bytes = self
+                    .pinned
+                    .source()
+                    .view(tile.range.offset, tile.range.len)
+                    .ok_or_else(|| {
+                        InferenceError::Unsupported(format!(
+                            "inline view of {} at {} misses the source",
+                            group.tensor.name, tile.range.offset
+                        ))
+                    })?;
+                MatVecEndpoint
+                    .execute(&op, tile, bytes, x, &mut out)
+                    .map_err(|e| InferenceError::from(SliceError::Compute(e)))?;
+            }
+            outs.push(out);
+        }
+        Ok(outs)
     }
 
     /// Batched matvec against an always-active weight: one tile read,
@@ -798,9 +821,11 @@ impl Qwen3MoeRuntime {
             .map_err(|e| InferenceError::from(SliceError::Storage(e)))?;
         let op = self
             .planner
-            .plan_matvec(&meta, source_len)
+            .plan_matvec_for_threads(&meta, source_len, self.mvp.threads())
             .map_err(|e| InferenceError::from(SliceError::Plan(e)))?;
         let mut out = vec![0f32; op.output_elements as usize];
+        let inline_bytes: u64 = op.tiles.iter().map(|t| t.range.len).sum();
+        self.counters.add_inline_matvec(op.tiles.len() as u64, inline_bytes, true);
         for tile in &op.tiles {
             let bytes = self
                 .pinned
@@ -818,6 +843,70 @@ impl Qwen3MoeRuntime {
         Ok(out)
     }
 
+    /// Decode's expert jobs run inline on the calling thread through
+    /// zero-copy views: measured on the reference server, a dispatch round
+    /// trip to the worker pool leaves the workers idle most of the wall
+    /// clock for decode-sized calls, so the pooled path ran the MoE block
+    /// at a fraction of one core while the integer kernels can do 8-14
+    /// GB/s on one. Every slab is whole rows through the same planner and
+    /// endpoint the pooled path uses, so the results are identical.
+    fn run_expert_jobs_inline(
+        &mut self,
+        layer: usize,
+        jobs: &[(usize, usize, Vec<usize>)],
+        inputs: &[Vec<&[f32]>],
+    ) -> Result<Vec<Vec<Vec<f32>>>, InferenceError> {
+        let mut result: Vec<Vec<Vec<f32>>> = Vec::with_capacity(jobs.len());
+        for (i, (kind, expert, _)) in jobs.iter().enumerate() {
+            let pinned = self.expert_pinned[layer][*kind][*expert];
+            let tensor = self.expert_meta(&slab_name(layer, *kind), *expert)?;
+            let op = {
+                let len = if pinned {
+                    self.pinned.source().len()
+                } else {
+                    self.streamed.source().len()
+                }
+                .map_err(|e| InferenceError::from(SliceError::Storage(e)))?;
+                self.planner
+                    .plan_matvec_for_threads(&tensor, len, self.mvp.threads())
+                    .map_err(|e| InferenceError::from(SliceError::Plan(e)))?
+            };
+            let x = inputs[i][0];
+            let mut out = vec![0f32; op.output_elements as usize];
+            let inline_bytes: u64 = op.tiles.iter().map(|t| t.range.len).sum();
+            self.counters
+                .add_inline_matvec(op.tiles.len() as u64, inline_bytes, pinned);
+            for tile in &op.tiles {
+                let bytes = if pinned {
+                    self.pinned.source().view(tile.range.offset, tile.range.len)
+                } else {
+                    self.streamed.source().view(tile.range.offset, tile.range.len)
+                };
+                match bytes {
+                    Some(bytes) => {
+                        MatVecEndpoint
+                            .execute(&op, tile, bytes, x, &mut out)
+                            .map_err(|e| InferenceError::from(SliceError::Compute(e)))?;
+                    }
+                    None => {
+                        let len = tile.range.len as usize;
+                        let mut scratch = vec![0u8; len];
+                        let source = if pinned { &self.pinned } else { &self.streamed };
+                        source
+                            .source()
+                            .read_exact_at(tile.range.offset, &mut scratch)
+                            .map_err(|e| InferenceError::from(SliceError::Storage(e)))?;
+                        MatVecEndpoint
+                            .execute(&op, tile, &scratch, x, &mut out)
+                            .map_err(|e| InferenceError::from(SliceError::Compute(e)))?;
+                    }
+                }
+            }
+            result.push(vec![out]);
+        }
+        Ok(result)
+    }
+
     /// One expert-slab job list executed as grouped matvecs: jobs are
     /// partitioned by whether the RAM budget pinned their slabs, and each
     /// partition runs as a single grouped call whose tiles are shared by all
@@ -828,6 +917,11 @@ impl Qwen3MoeRuntime {
         jobs: &[(usize, usize, Vec<usize>)],
         inputs: &[Vec<&[f32]>],
     ) -> Result<Vec<Vec<Vec<f32>>>, InferenceError> {
+        if !PREFILLING.load(std::sync::atomic::Ordering::Relaxed)
+            && inputs.iter().all(|ins| ins.len() == 1)
+        {
+            return self.run_expert_jobs_inline(layer, jobs, inputs);
+        }
         let mut classes: [(Vec<usize>, bool); 2] = [(Vec::new(), true), (Vec::new(), false)];
         for (i, (kind, expert, _)) in jobs.iter().enumerate() {
             let class = if self.expert_pinned[layer][*kind][*expert] { 0 } else { 1 };

@@ -124,6 +124,18 @@ impl PerfCounters {
         }
     }
 
+    /// Account one inline (calling-thread) matvec whose tiles are known.
+    pub fn add_inline_matvec(&mut self, tiles: u64, bytes: u64, pinned: bool) {
+        self.matvecs += 1;
+        self.tiles += tiles;
+        self.bytes_read += bytes;
+        if pinned {
+            self.pinned_read_bytes += bytes;
+        } else {
+            self.streamed_read_bytes += bytes;
+        }
+    }
+
     /// Weight bytes read per decode token so far; 0.0 before any decode.
     pub fn bytes_per_decode_token(&self) -> f64 {
         if self.decode_tokens == 0 {
