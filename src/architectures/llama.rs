@@ -81,6 +81,11 @@ fn tap_layer(tap: bool, tap_all: bool, layer: usize) -> bool {
     tap && (layer == 0 || tap_all)
 }
 
+fn layer_tap_enabled(layer: usize) -> bool {
+    let tap = std::env::var_os("STRATUM_TAP").is_some();
+    tap && (layer == 0 || std::env::var_os("STRATUM_TAP_ALL").is_some())
+}
+
 /// Why running the model failed.
 #[derive(Debug)]
 pub enum InferenceError {
@@ -665,6 +670,12 @@ impl LlamaRuntime {
         for &t in tokens {
             xs.push(self.embedding(t)?);
         }
+        if tap && layer_tap_enabled(0) {
+            for (i, x) in xs.iter().enumerate() {
+                let e: f32 = x.iter().map(|v| v * v).sum();
+                eprintln!("tap prefill pos{} embed ||x||^2={e:.4}", pos0 + i);
+            }
+        }
 
         for layer in 0..cfg.layers {
             let attn_w = self.vector(&format!("blk.{layer}.attn_norm.weight"))?;
@@ -681,6 +692,17 @@ impl LlamaRuntime {
             let mut qs = self.matvec_batch(&format!("blk.{layer}.attn_q.weight"), &h_refs)?;
             let mut ks = self.matvec_batch(&format!("blk.{layer}.attn_k.weight"), &h_refs)?;
             let vs = self.matvec_batch(&format!("blk.{layer}.attn_v.weight"), &h_refs)?;
+            if tap && layer_tap_enabled(layer) {
+                for (i, q) in qs.iter().enumerate() {
+                    let eq: f32 = q.iter().map(|v| v * v).sum();
+                    let ek: f32 = ks[i].iter().map(|v| v * v).sum();
+                    let ev: f32 = vs[i].iter().map(|v| v * v).sum();
+                    eprintln!(
+                        "tap prefill L{layer} pos{} q={eq:.4} k={ek:.4} v={ev:.4}",
+                        pos0 + i
+                    );
+                }
+            }
 
             for (i, qi) in qs.iter_mut().enumerate() {
                 let pos = pos0 + i;
@@ -742,6 +764,15 @@ impl LlamaRuntime {
             let a_refs: Vec<&[f32]> = attns.iter().map(|a| a.as_slice()).collect();
             let attn_outs =
                 self.matvec_batch(&format!("blk.{layer}.attn_output.weight"), &a_refs)?;
+            if tap && layer_tap_enabled(layer) {
+                for (i, o) in attn_outs.iter().enumerate() {
+                    let e: f32 = o.iter().map(|v| v * v).sum();
+                    eprintln!(
+                        "tap prefill L{layer} pos{} attn_out(post-proj) ||o||^2={e:.4}",
+                        pos0 + i
+                    );
+                }
+            }
             for (x, o) in xs.iter_mut().zip(attn_outs.iter()) {
                 for (xi, oi) in x.iter_mut().zip(o.iter()) {
                     *xi += oi;
@@ -758,8 +789,27 @@ impl LlamaRuntime {
                 })
                 .collect();
             let h2_refs: Vec<&[f32]> = h2s.iter().map(|h| h.as_slice()).collect();
+            if tap && layer_tap_enabled(layer) {
+                for (i, h2) in h2s.iter().enumerate() {
+                    let e: f32 = h2.iter().map(|v| v * v).sum();
+                    eprintln!(
+                        "tap prefill L{layer} pos{} ffn_norm ||h2||^2={e:.4}",
+                        pos0 + i
+                    );
+                }
+            }
             let gates = self.matvec_batch(&format!("blk.{layer}.ffn_gate.weight"), &h2_refs)?;
             let ups = self.matvec_batch(&format!("blk.{layer}.ffn_up.weight"), &h2_refs)?;
+            if tap && layer_tap_enabled(layer) {
+                for (i, g) in gates.iter().enumerate() {
+                    let eg: f32 = g.iter().map(|v| v * v).sum();
+                    let eu: f32 = ups[i].iter().map(|v| v * v).sum();
+                    eprintln!(
+                        "tap prefill L{layer} pos{} gate={eg:.4} up={eu:.4}",
+                        pos0 + i
+                    );
+                }
+            }
             let acts: Vec<Vec<f32>> = gates
                 .into_iter()
                 .zip(ups.into_iter())
@@ -772,6 +822,15 @@ impl LlamaRuntime {
                 .collect();
             let a_refs: Vec<&[f32]> = acts.iter().map(|a| a.as_slice()).collect();
             let downs = self.matvec_batch(&format!("blk.{layer}.ffn_down.weight"), &a_refs)?;
+            if tap && layer_tap_enabled(layer) {
+                for (i, d) in downs.iter().enumerate() {
+                    let e: f32 = d.iter().map(|v| v * v).sum();
+                    eprintln!(
+                        "tap prefill L{layer} pos{} ffn_out(down) ||d||^2={e:.4}",
+                        pos0 + i
+                    );
+                }
+            }
             for (x, d) in xs.iter_mut().zip(downs.iter()) {
                 for (xi, di) in x.iter_mut().zip(d.iter()) {
                     *xi += di;
