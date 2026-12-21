@@ -386,7 +386,7 @@ impl Qwen3MoeRuntime {
             pinned_slabs = total_slabs;
             pinned_bytes = always_active
                 + slab_list.iter().map(|(_, _, _, s)| *s).sum::<u64>();
-        } else {
+        } else if total_slabs == 0 || std::env::var_os("STRATUM_PIN_EXPERTS").is_some() {
             let mut budget = ram_budget.saturating_sub(always_active);
             pinned_bytes = always_active;
             // Fill round-robin by expert index, so every layer keeps an
@@ -402,6 +402,19 @@ impl Qwen3MoeRuntime {
                 pinned_slabs += 1;
                 expert_pinned[layer][kind][e] = true;
             }
+        } else {
+            // MoE over RAM: a per-token run touches a few hundred slabs,
+            // far less than the file, and the pin budget filled with
+            // round-robin slabs only pushes the hot set out of the page
+            // cache - nothing here is mlocked, so the "pinned" tier was
+            // evicting the slabs every token actually routes to. Leave
+            // the expert slabs to the kernel's LRU: it keeps exactly the
+            // hot set resident, which is the regime llama.cpp runs in,
+            // with the hot per-token working set fitting alongside the
+            // always-active weights. STRATUM_PIN_EXPERTS restores the
+            // budget fill for comparison.
+            pinned_bytes = always_active;
+            pinned_slabs = 0;
         }
 
         // Warm the page cache in the background for everything the RAM
