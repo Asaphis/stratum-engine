@@ -5,12 +5,27 @@
 //! read, so the design goal is to minimise bytes read per token and to keep
 //! compute and I/O overlapped so neither waits.
 
+mod architectures;
+mod accounting;
 mod bench;
+#[allow(dead_code)]
+mod buffer_pool;
 mod gguf;
 mod io;
 mod math;
+mod json;
 mod model;
+#[allow(dead_code)]
+mod planner;
+mod sampling;
+mod scheduler;
+mod server;
 mod pipeline;
+mod simd;
+#[allow(dead_code)]
+mod executor;
+#[allow(dead_code)]
+mod storage;
 mod tier;
 mod tokenizer;
 
@@ -34,15 +49,35 @@ COMMANDS:
     layers   Show per-layer tensor layout, KV heads and attention pattern.
     stream   Stream every layer with a prefetching reader and report overlap.
     generate Run the forward pass and generate tokens from a prompt.
+    infer    Generate with the storage-to-compute runtime (planner, pool,
+             leased buffers, ranged weight reads) on a llama-family GGUF.
+             `--draft <gguf> [--draft-tokens n]` adds greedy speculative
+             decoding: the draft proposes, the target verifies in one
+             batched pass per round (lossless vs plain greedy).
+    perf     Run `infer` and report the memory budget plus measured storage
+             and compute time, bytes per token, and decode speed.
+    chat     Interactive chat over the scheduler; /quit exits, /reset
+             clears the conversation.
+    serve    OpenAI-compatible HTTP API on the same scheduler:
+             POST /v1/chat/completions, GET /v1/models, GET /stats.
     tiers    Show how a RAM budget splits the model into pinned and streamed
              weights, and the resulting cost per token. Plans only.
 
 OPTIONS:
     --bytes <n>   Bytes to read in the sequential pass (default 2147483648)
     --block <n>   Read size in bytes, rounded to 4096 (default 8388608)
-    --ram <n>     Bytes of weights to pin in RAM (default 0, stream all)
+    --ram <n>     Bytes of weights to pin in RAM (default: 75% of system
+                  memory; the rest streams from storage)
     --budget <n>  RAM budget in GiB for `tiers` (default 12)
-    --prompt <s>  Text to send to `generate` (default: Hello)
+    --prompt <s>  Text to send to `generate`/`infer` (default: Hello)
+    --tokens <n>  Reply token budget for `infer`/`perf`/`chat`/`serve`
+    --port <n>    Port for `serve` (default 8080, loopback only)
+    --ctx <n>     Cap the KV cache at n tokens (chat/serve/perf)
+    --threads <n> Parallel tile workers for the new runtime (default: cores
+                  capped at 8)
+    --cached      Read weights through the page cache instead of direct I/O.
+                  Faster once the model fits in RAM; skips the O_DIRECT
+                  discipline that protects larger-than-RAM models.
     --raw         `generate`: skip the chat template, encode the text as-is
 ";
 
@@ -61,6 +96,10 @@ fn main() -> ExitCode {
         "layers" => cmd_layers(&args[1..]),
         "stream" => cmd_stream(&args[1..]),
         "generate" => cmd_generate(&args[1..]),
+        "infer" => cmd_infer(&args[1..]),
+        "perf" => cmd_perf(&args[1..]),
+        "chat" => cmd_chat(&args[1..]),
+        "serve" => cmd_serve(&args[1..]),
         "tiers" => cmd_tiers(&args[1..]),
         other => {
             eprintln!("unknown command: {other}\n\n{USAGE}");
@@ -74,6 +113,44 @@ fn flag(args: &[String], name: &str, default: u64) -> u64 {
         .find(|w| w[0] == name)
         .and_then(|w| w[1].parse().ok())
         .unwrap_or(default)
+}
+
+fn has_flag(args: &[String], name: &str) -> bool {
+    args.iter().any(|a| a == name)
+}
+
+/// Total system memory in bytes, from /proc/meminfo; 0 when unknown.
+fn system_ram_bytes() -> u64 {
+    let Ok(info) = std::fs::read_to_string("/proc/meminfo") else {
+        return 0;
+    };
+    for line in info.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            let kb: u64 = rest
+                .trim()
+                .trim_end_matches(" kB")
+                .replace(' ', "")
+                .parse()
+                .unwrap_or(0);
+            return kb * 1024;
+        }
+    }
+    0
+}
+
+/// Open the storage-to-compute runtime with the flags the CLI commands share.
+/// The architecture comes from the model file itself. The default RAM
+/// budget is 75% of system memory, overridable with `--ram <bytes>`.
+fn open_runtime(
+    path: &PathBuf,
+    ctx: usize,
+    args: &[String],
+) -> Result<architectures::AnyRuntime, String> {
+    let threads = flag(args, "--threads", 0) as usize;
+    let cached = has_flag(args, "--cached");
+    let ctx = if ctx == 0 { usize::MAX } else { ctx };
+    let ram = flag(args, "--ram", system_ram_bytes() * 3 / 4);
+    architectures::AnyRuntime::open_with(path, ctx, threads, cached, ram)
 }
 
 fn cmd_bench(args: &[String]) -> ExitCode {
@@ -119,6 +196,302 @@ fn cmd_bench(args: &[String]) -> ExitCode {
 
 /// Stream every layer once with a prefetching reader and report overlap.
 /// This is the measurement that tells us whether the architecture holds.
+fn cmd_chat(args: &[String]) -> ExitCode {
+    let Some(path) = args.first() else {
+        eprintln!("chat needs a model path\n\n{USAGE}");
+        return ExitCode::from(2);
+    };
+    let max_tokens = flag(args, "--tokens", 64) as usize;
+    let ctx = flag(args, "--ctx", 0) as usize;
+    let rt = match open_runtime(&PathBuf::from(path), ctx, args) {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("model: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let sched = match scheduler::Scheduler::start(rt, 16) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("scheduler: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    println!("stratum chat — type a message; /reset clears, /quit exits");
+    let mut history: Vec<(String, String)> = Vec::new();
+    let stdin = std::io::stdin();
+    loop {
+        print!("you> ");
+        use std::io::Write;
+        let _ = std::io::stdout().flush();
+        let mut line = String::new();
+        if stdin.read_line(&mut line).unwrap_or(0) == 0 {
+            break;
+        }
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        match line {
+            "/quit" | "/exit" => break,
+            "/reset" => {
+                history.clear();
+                println!("(conversation cleared)");
+                continue;
+            }
+            _ => {}
+        }
+        history.push(("user".into(), line.to_string()));
+        let prompt = history
+            .iter()
+            .map(|(r, c)| format!("{r}: {c}"))
+            .chain(["assistant:".into()])
+            .collect::<Vec<_>>()
+            .join("\n");
+        let req = scheduler::Request {
+            prompt,
+            max_tokens,
+            cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+        let rx = match sched.submit(req) {
+            Ok(rx) => rx,
+            Err(e) => {
+                eprintln!("submit: {e}");
+                continue;
+            }
+        };
+        match rx.recv() {
+            Ok(Ok(reply)) => {
+                println!("stratum> {}", reply.text);
+                history.push(("assistant".into(), reply.text));
+            }
+            Ok(Err(e)) => eprintln!("generation failed: {e}"),
+            Err(_) => eprintln!("scheduler dropped the request"),
+        }
+    }
+    sched.shutdown();
+    ExitCode::SUCCESS
+}
+
+fn cmd_serve(args: &[String]) -> ExitCode {
+    let Some(path) = args.first() else {
+        eprintln!("serve needs a model path\n\n{USAGE}");
+        return ExitCode::from(2);
+    };
+    let port = flag(args, "--port", 8080);
+    let max_tokens = flag(args, "--tokens", 32) as usize;
+    let ctx = flag(args, "--ctx", 0) as usize;
+    let path = PathBuf::from(path);
+    let rt = match open_runtime(&path, ctx, args) {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("model: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let model_id = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string());
+    let sched = match scheduler::Scheduler::start(rt, 64) {
+        Ok(s) => std::sync::Arc::new(s),
+        Err(e) => {
+            eprintln!("scheduler: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let listener = match std::net::TcpListener::bind(("127.0.0.1", port as u16)) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("bind 127.0.0.1:{port}: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    println!("stratum serve: model {model_id}, reply budget {max_tokens} tokens");
+    println!("  POST http://127.0.0.1:{port}/v1/chat/completions");
+    println!("  GET  http://127.0.0.1:{port}/v1/models");
+    println!("  GET  http://127.0.0.1:{port}/stats");
+    server::Server::new(sched, model_id).serve(listener)
+}
+
+fn cmd_perf(args: &[String]) -> ExitCode {
+    let Some(path) = args.first() else {
+        eprintln!("perf needs a model path\n\n{USAGE}");
+        return ExitCode::from(2);
+    };
+    let path = PathBuf::from(path);
+    let max_tokens = flag(args, "--tokens", 32) as usize;
+    let limit = flag(args, "--ctx", 0) as usize;
+    let prompt = args
+        .windows(2)
+        .find(|w| w[0] == "--prompt")
+        .map(|w| w[1].clone())
+        .unwrap_or_else(|| "Hello".into());
+
+    println!("stratum perf (storage-to-compute runtime)");
+    let mut rt = match open_runtime(&path, limit, args) {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("model: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    println!("  model     {} (kv sized for {})", rt.model_summary(), rt.kv_context());
+    println!(
+        "  runtime   {} tile workers, {} MiB tiles, {}",
+        rt.threads(),
+        rt.pool_counters().slot_capacity / (1024 * 1024),
+        if rt.cached() { "page cache" } else { "O_DIRECT" }
+    );
+    println!("  pinned    {}", rt.pin_summary());
+
+    println!("\nmemory budget by category:");
+    for line in rt.memory_report().to_string().lines() {
+        println!("  {line}");
+    }
+
+    let out = match rt.generate(&prompt, max_tokens) {
+        Ok(out) => out,
+        Err(e) => {
+            eprintln!("inference failed: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let pool = rt.pool_counters();
+    println!("\nmeasured on this run:");
+    for line in rt.counters().to_string().lines() {
+        println!("  {line}");
+    }
+    println!("  pool high-water  {} of {} slots", pool.high_water, pool.slot_count);
+    println!("  pool waits       {} us across {} contended acquires", pool.total_wait_us, pool.contended_acquires);
+    let tiles = rt.counters().tiles;
+    if tiles > 0 {
+        let avg = rt.counters().bytes_read as f64 / tiles as f64;
+        println!("  avg tile         {:.0} bytes over {} tiles", avg, tiles);
+    }
+    println!(
+        "  read overlap     {} parallel workers, sum of worker times",
+        rt.threads()
+    );
+    println!("\noutput: {out:?}");
+    ExitCode::SUCCESS
+}
+
+fn cmd_infer(args: &[String]) -> ExitCode {
+    let Some(path) = args.first() else {
+        eprintln!("infer needs a model path\n\n{USAGE}");
+        return ExitCode::from(2);
+    };
+    let path = PathBuf::from(path);
+    let max_tokens = flag(args, "--tokens", 32) as usize;
+    let prompt = args
+        .windows(2)
+        .find(|w| w[0] == "--prompt")
+        .map(|w| w[1].clone())
+        .unwrap_or_else(|| "Hello".into());
+    let draft_path = args
+        .windows(2)
+        .find(|w| w[0] == "--draft")
+        .map(|w| PathBuf::from(&w[1]));
+    let draft_tokens = flag(args, "--draft-tokens", 4) as usize;
+
+    println!("stratum infer (storage-to-compute runtime)");
+    // A draft model needs real RAM beside the target's pinned weights and
+    // KV cache; shrink the target's pin budget to make room.
+    let mut target_args: Vec<String> = args.to_vec();
+    if draft_path.is_some() {
+        let ram = flag(args, "--ram", system_ram_bytes() * 3 / 4);
+        let reduced = ram.saturating_sub(1536 * 1024 * 1024);
+        target_args = args
+            .iter()
+            .filter(|a| a != &"--ram")
+            .cloned()
+            .collect();
+        target_args.push("--ram".into());
+        target_args.push(reduced.to_string());
+    }
+    let mut rt = match open_runtime(&path, usize::MAX, &target_args) {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("model: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    println!("  model     {}", rt.model_summary());
+    println!("  pinned    {}", rt.pin_summary());
+    println!("  prompt    {prompt:?}");
+    println!();
+
+    let start = std::time::Instant::now();
+    let raw = has_flag(args, "--raw");
+    let generated = match (&draft_path, raw) {
+        (Some(draft_path), _) => {
+            let mut draft = match open_runtime(draft_path, usize::MAX, &target_args) {
+                Ok(d) => d,
+                Err(e) => {
+                    eprintln!("draft model: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            if raw {
+                rt.generate_speculative_raw(&prompt, max_tokens, &mut draft, draft_tokens)
+            } else {
+                match (&mut rt, &mut draft) {
+                    (architectures::AnyRuntime::Llama(t), architectures::AnyRuntime::Llama(d)) => t
+                        .generate_speculative(&prompt, max_tokens, d, draft_tokens)
+                        .map_err(|e| e.to_string()),
+                    _ => Err("speculative decoding needs llama-architecture models".into()),
+                }
+            }
+        }
+        (None, true) => rt.generate_raw(&prompt, max_tokens),
+        (None, false) => rt.generate(&prompt, max_tokens),
+    };
+    let out = match generated {
+        Ok(out) => out,
+        Err(e) => {
+            eprintln!("inference failed: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let elapsed = start.elapsed().as_secs_f64();
+    println!("{out}");
+    println!();
+    println!("  {max_tokens} tokens requested in {elapsed:.3}s");
+    for line in rt.counters().to_string().lines() {
+        println!("  {line}");
+    }
+    if std::env::var_os("STRATUM_ROUTE_STATS").is_some() {
+        for (layer, hits) in rt.expert_hits().iter().enumerate() {
+            for (expert, n) in hits.iter().enumerate() {
+                if *n > 0 {
+                    eprintln!("route {layer} {expert} {n}");
+                }
+            }
+        }
+    }
+    if std::env::var_os("STRATUM_PHASE_STATS").is_some() {
+        let (attn, moe, glue) = rt.phase_stats();
+        eprintln!(
+            "phase attn {:.1} ms, moe {:.1} ms, glue {:.1} ms",
+            attn as f64 / 1000.0,
+            moe as f64 / 1000.0,
+            glue as f64 / 1000.0
+        );
+        let (moe_mv, moe_prep, attn_mv, moe_mv_pre) =
+            architectures::qwen3_moe::sub_phase_stats();
+        eprintln!(
+            "sub-phase moe-matvec {:.1} ms (prefill {:.1} ms), moe-prep {:.1} ms, attn-matvec {:.1} ms",
+            moe_mv as f64 / 1000.0,
+            moe_mv_pre as f64 / 1000.0,
+            moe_prep as f64 / 1000.0,
+            attn_mv as f64 / 1000.0
+        );
+    }
+    ExitCode::SUCCESS
+}
+
 fn cmd_generate(args: &[String]) -> ExitCode {
     let Some(path) = args.first() else { eprintln!("generate needs a model path"); return ExitCode::from(2); };
     let path = PathBuf::from(path);
@@ -373,7 +746,7 @@ fn cmd_meta(args: &[String]) -> ExitCode {
     for (k, v) in keys {
         if k.contains("tokenizer") { continue; }
         let rendered = match v {
-            gguf::Value::Array(_, items) => {
+            gguf::Value::Array(items) => {
                 if items.len() > 8 { format!("[{} items]", items.len()) } else { format!("{items:?}") }
             }
             other => format!("{other:?}"),
@@ -466,3 +839,4 @@ fn cmd_info(args: &[String]) -> ExitCode {
         }
     }
 }
+mod decode_pool;

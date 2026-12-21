@@ -31,8 +31,6 @@ pub struct Chunk {
     pub step: Step,
     /// Raw bytes of the disk-tier tensors, laid out back to back.
     pub data: Vec<u8>,
-    /// Byte offset of each disk-tier tensor within `data`.
-    pub offsets: Vec<usize>,
     /// For each tensor in the step: `Some(off)` if it streamed, `None` if it
     /// is served from the RAM tier.
     pub slots: Vec<Option<usize>>,
@@ -209,10 +207,6 @@ impl Pipeline {
         })
     }
 
-    pub fn steps(&self) -> &[Step] {
-        &self.steps
-    }
-
     /// Stream every step once, in order, with a background reader.
     ///
     /// Tensors held in the RAM tier are skipped by the reader, so they cost no
@@ -278,7 +272,6 @@ impl Pipeline {
                     None => Ok(Chunk {
                         step: step.clone(),
                         data,
-                        offsets,
                         slots,
                         ram: ram.clone(),
                         read_time,
@@ -313,21 +306,6 @@ impl Pipeline {
         stats.wait_time = waited;
         stats.wall = wall_start.elapsed();
         Ok(stats)
-    }
-
-    /// Bytes one full pass over every step reads from disk. With a RAM tier
-    /// this is less than the model size: the pinned tensors cost nothing.
-    pub fn bytes_per_pass(&self) -> u64 {
-        self.steps
-            .iter()
-            .map(|s| {
-                s.tensors
-                    .iter()
-                    .filter(|i| !self.pinned[**i])
-                    .map(|i| self.infos[*i].n_bytes)
-                    .sum::<u64>()
-            })
-            .sum()
     }
 }
 

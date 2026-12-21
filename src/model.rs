@@ -131,13 +131,6 @@ impl Arch {
             layers,
         })
     }
-
-    pub fn kv_bytes_per_token(&self) -> usize {
-        self.layers
-            .iter()
-            .map(|l| 2 * l.kv_dim * 4)
-            .sum()
-    }
 }
 
 /// Per-layer key/value cache, resident in RAM and never streamed.
@@ -164,10 +157,6 @@ impl KvCache {
         }
     }
 
-    pub fn clear(&mut self) {
-        self.lens.iter_mut().for_each(|l| *l = 0);
-    }
-
     pub fn len(&self, layer: usize) -> usize {
         self.lens[layer]
     }
@@ -190,14 +179,6 @@ pub struct PassStats {
 }
 
 impl PassStats {
-    pub fn tok_per_sec(&self) -> f64 {
-        if self.wall.is_zero() {
-            0.0
-        } else {
-            1.0 / self.wall.as_secs_f64()
-        }
-    }
-
     pub fn mbps(&self) -> f64 {
         if self.read_time.is_zero() {
             0.0
@@ -248,10 +229,6 @@ pub struct Model {
 }
 
 impl Model {
-    pub fn open(path: &Path, n_ctx: usize, depth: usize) -> io::Result<Self> {
-        Self::open_full(path, n_ctx, depth, 4, 0)
-    }
-
     /// Open with an explicit RAM budget, in bytes, for the resident weight tier.
     /// Zero means everything streams, which is the slowest configuration.
     pub fn open_with_ram(
@@ -261,10 +238,6 @@ impl Model {
         ram_budget: u64,
     ) -> io::Result<Self> {
         Self::open_full(path, n_ctx, depth, 4, ram_budget)
-    }
-
-    pub fn open_with_threads(path: &Path, n_ctx: usize, depth: usize, threads: usize) -> io::Result<Self> {
-        Self::open_full(path, n_ctx, depth, threads, 0)
     }
 
     pub fn open_full(
@@ -554,7 +527,7 @@ impl Model {
         let ls = &a.layers[layer];
         let n_embd = a.n_embd;
 
-        let mut find = |suffix: &str| -> Option<(usize, usize)> {
+        let find = |suffix: &str| -> Option<(usize, usize)> {
             let full = format!("blk.{layer}.{suffix}.weight");
             chunk
                 .step
@@ -723,34 +696,9 @@ mod tests {
         assert_eq!(c.len(1), 0);
         assert_eq!(c.bytes(), (16 * 4 + 16 * 8) * 2 * 4);
         c.lens[0] = 5;
-        c.clear();
+        assert_eq!(c.len(0), 5);
+        c.lens[0] = 0;
         assert_eq!(c.len(0), 0);
-    }
-
-    #[test]
-    fn kv_bytes_per_token_sums_layers() {
-        let arch = Arch {
-            name: "t".into(),
-            n_layers: 1,
-            n_embd: 4,
-            n_vocab: 4,
-            n_ff: 4,
-            rms_eps: 1e-6,
-            logit_softcap: None,
-            layers: vec![LayerShape {
-                n_heads: 2,
-                n_kv_heads: 1,
-                head_dim: 4,
-                q_dim: 8,
-                kv_dim: 4,
-                o_in: 8,
-                sliding_window: None,
-                rope_base: 1e4,
-                rope_dims: 4,
-                v_is_k: false,
-            }],
-        };
-        assert_eq!(arch.kv_bytes_per_token(), 2 * 4 * 4);
     }
 
     #[test]
@@ -764,6 +712,5 @@ mod tests {
             logits_ready: true,
         };
         assert!((s.mbps() - 500.0).abs() < 1e-6);
-        assert!((s.tok_per_sec() - 0.25).abs() < 1e-9);
     }
 }

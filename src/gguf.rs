@@ -69,7 +69,7 @@ pub enum Value {
     F32(f32),
     Bool(bool),
     String(String),
-    Array(ValueType, Vec<Value>),
+    Array(Vec<Value>),
     U64(u64),
     I64(i64),
     F64(f64),
@@ -116,7 +116,7 @@ impl Value {
 
     pub fn as_array(&self) -> Option<&[Value]> {
         match self {
-            Self::Array(_, v) => Some(v),
+            Self::Array(v) => Some(v),
             _ => None,
         }
     }
@@ -240,11 +240,6 @@ pub struct TensorInfo {
 impl TensorInfo {
     pub fn elements(&self) -> u64 {
         self.dims.iter().product::<u64>().max(1)
-    }
-
-    /// Bytes read per token when this tensor is needed for one forward step.
-    pub fn bytes_per_token(&self) -> u64 {
-        self.n_bytes
     }
 }
 
@@ -493,7 +488,7 @@ impl<'a> Reader<'a> {
                 for _ in 0..n {
                     items.push(self.value(elem)?);
                 }
-                Value::Array(elem, items)
+                Value::Array(items)
             }
         })
     }
@@ -501,7 +496,7 @@ impl<'a> Reader<'a> {
 
 #[cfg(test)]
 mod align_tests {
-    use super::*;
+    
 
     /// The data section starts at the next multiple of `general.alignment`
     /// after the header, not at the raw cursor position. Getting this wrong

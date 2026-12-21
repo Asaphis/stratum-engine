@@ -8,92 +8,115 @@ VRAM — if the model does not fit, it does not run. Stratum treats storage as t
 memory that holds the model and RAM as a small working buffer, so the ceiling
 becomes disk size instead of memory size.
 
-> **Status: early.** The I/O layer and storage benchmark exist and are tested.
-> The inference pipeline is not built yet. See [Roadmap](#roadmap).
+> **Status: the storage-to-compute architecture is built and tested end to end.**
+> Every weight read goes through one path — planner → buffer-pool lease → ranged
+> read → compute → release — and a real llama model generates coherent text with
+> no weights resident. The older Gemma prototype (`model.rs`, `pipeline.rs`,
+> `tier.rs`) still exists alongside the new runtime and is clearly separate.
 
-## Why this can work
+## What exists
 
-A generated token costs **bytes read from storage**. Everything in the design
-serves one goal: reduce that number, and overlap the reads with compute so
-neither waits.
-
-Two things make it tractable:
-
-1. **Mixture-of-Experts models.** A dense model needs every weight for every
-   token. An MoE model routes each token through a small subset of experts — for
-   Gemma 4 26B A4B that is 8 of 128 experts per token, so roughly 3.8B active
-   parameters out of 25.2B total. Less to read, and a better model.
-2. **Batching aligned by layer.** When several requests are in flight, the
-   scheduler holds them at the same layer, reads that layer's experts once, and
-   applies them to all of them. More concurrent users costs almost nothing extra
-   per layer — throughput rises with concurrency, which is the opposite of the
-   usual memory-bound problem.
+| Component | What it is |
+|---|---|
+| `storage/` | The storage contract: a source reports its length and fills caller buffers at a byte offset — nothing more. `FileWeightSource` (O_DIRECT, 4096-byte alignment), a GGUF adapter, and a mock source for tests. |
+| `buffer_pool.rs` | A fixed pool of aligned buffers with a declared byte bound, leased per read, with backpressure when exhausted. Dropped leases release their slot on every path, including errors and cancellation. |
+| `planner.rs` | Turns a matvec over a stored tensor into bounded byte-range tiles that each fit one pool slot. |
+| `executor.rs` | Runs a planned matvec tile by tile: lease, read, compute, release. Tiles are split across parallel workers — one leased slot each, disjoint accumulators summed in deterministic order. Reports tiles, bytes read, storage time, compute time. |
+| `architectures/llama.rs` | The full llama graph on the new runtime: GQA, RoPE, SwiGLU, per-layer KV cache, greedy decode. Correctness is gated by an independent f64 reference implementation of the whole forward pass. |
+| `accounting.rs` | Memory budget by category (weight pool, KV state, activations, metadata) and performance counters with prefill and decode kept separate. |
+| `scheduler.rs` | A bounded request queue feeding one runtime, with per-request cancellation between tokens. Requests execute one at a time; cross-request batching is deliberately not claimed. |
+| `server.rs` + `json.rs` | A std-only OpenAI-compatible HTTP API over the same scheduler. |
 
 ## Measured
 
-On a CPU-only cloud box (4 vCPU, 16 GB RAM, no GPU), reading a 23.8 GB model
-file with `O_DIRECT` so the page cache is bypassed:
+From the new end-to-end path, decoding `stories260K` (a real llama model, F32)
+from this repository's CI-style sandbox storage with O_DIRECT:
 
-| | Throughput |
+| | |
 |---|---|
-| Cold sequential | 502 MB/s |
-| Cold random | 521 MB/s |
-| p99 single read (8 MiB block) | 35.9 ms |
+| Storage share of decode time | 97.7% |
+| Bytes read per generated token | 1.23 MB (all weights, once per token) |
+| Average tile read | 3,885 bytes |
+| Decode speed | 68–77 tok/s (sandbox NVMe) |
 
-Random reads being as fast as sequential means scattered expert fetches are not
-penalised on this hardware — the storage is NVMe-backed.
+These are measurements of this path on this hardware, not constants. Reproduce
+with `stratum perf` — it prints the memory budget and the counters for your
+disk. Historical figures from earlier machines (≈500–740 MB/s cold O_DIRECT)
+set the ceiling; they are not predictions of engine speed.
 
-Those figures set the **ceiling** for tokens per second at a given
-bytes-per-token. They are not predictions of engine speed; real throughput will
-be lower once compute and imperfect overlap are counted. The benchmark prints
-the ceiling so it can be compared against what the engine later achieves.
+The memory budget is computed from geometry, not observed after the fact: a
+run of `stories260K` declares 2.52 MiB total (0.01 weight pool, 2.50 KV state,
+~0 activations, 0.01 metadata) — the model file is 1.1 MB, and a multi-GB model
+would still cost only its KV state plus the small pool.
 
 ## Usage
 
 ```bash
 cargo build --release
 
-# What can this storage do? Sets the budget for everything else.
+# Storage ceiling for a file: sets the budget everything else must live in.
 ./target/release/stratum bench /path/to/model.gguf
 
-# File geometry
-./target/release/stratum info /path/to/model.gguf
+# Inspect a GGUF
+./target/release/stratum meta /path/to/model.gguf
+
+# Generate with the storage-to-compute runtime (llama-family GGUF)
+./target/release/stratum infer /path/to/model.gguf --prompt "Once upon a time" --tokens 32
+
+# Memory budget + measured performance for one run
+./target/release/stratum perf /path/to/model.gguf --tokens 32
+
+# Interactive chat (same scheduler)
+./target/release/stratum chat /path/to/model.gguf
+
+# OpenAI-compatible API, loopback only
+./target/release/stratum serve /path/to/model.gguf --port 8080
+#   POST /v1/chat/completions   GET /v1/models   GET /stats
+```
+
+```bash
+curl -s http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"messages":[{"role":"user","content":"Once upon a time"}],"max_tokens":16}'
 ```
 
 ## Design
 
 | Component | Approach |
 |---|---|
-| **I/O** | `O_DIRECT`, page cache bypassed. When the working set exceeds RAM the kernel page cache thrashes — evicting pages needed next. Stratum manages its own aligned buffers instead. |
-| **Format** | One file per layer, experts contiguous, index header. A prefetch becomes one sequential read at a known offset. Not GGUF — a flat blob cannot be seeked into efficiently. |
-| **Pipeline** | Prefetch thread loads layer N+1 while compute runs layer N. Compute never waits on I/O. |
-| **Scheduling** | Requests aligned to the same layer; one read serves the whole batch. Prefill and decode get separate paths — prefill amortises weight reads across the prompt, decode does not. |
-| **KV cache** | Always resident in RAM. Small, read every token, never streamed. |
-| **Quantisation** | Per-expert, to cut bytes read per token. Dequantise into a scratch buffer that stays in CPU cache. |
-| **Server** | OpenAI-compatible HTTP, so existing backends work unchanged. |
+| **Storage** | One small contract (`WeightSource`): length plus exact byte ranges into caller-owned buffers. Local O_DIRECT today; any backing store can sit behind the same contract. |
+| **Memory** | A declared byte bound for the weight pool, set at open, never grown. Leases carry the bound; the pool applies backpressure. KV cache and activations are accounted separately and explicitly limited. |
+| **Compute** | Tile-by-tile matvec with fused decode+reduce (no full-tile f32 scratch), executed by parallel workers — reads and compute both scale with the worker count (`--threads`, default: cores capped at 8). One leased slot per worker keeps the pool bound `slots × 4 MiB`, constant as the model grows. |
+| **Scheduling** | Bounded queue, per-request state, cancellation between tokens. Batching comes only when requests can be aligned so one read serves several of them without corrupting any output. |
+| **Server** | OpenAI-compatible HTTP as a thin wrapper over the scheduler — no second inference path. |
 
 ## Roadmap
 
-- [x] Direct I/O layer with aligned buffers, tested
-- [x] Cold storage benchmark
-- [ ] Layer/expert index and prefetch pipeline
-- [ ] Layer-synchronised batch scheduler
-- [ ] MoE routing → expert prefetch list
-- [ ] Compute kernels (matrix multiply, attention, quant/dequant)
-- [ ] Tokeniser and sampling
-- [ ] OpenAI-compatible server
+- [x] Storage contract, O_DIRECT file source, GGUF adapter, mock source
+- [x] Buffer pool with declared byte bound, leases, backpressure
+- [x] Tile planner and matvec executor
+- [x] Llama model graph with an independent-reference correctness gate
+- [x] Memory accounting and measured performance (`stratum perf`)
+- [x] Bounded scheduler with cancellation and concurrency measurements
+- [x] CLI chat and OpenAI-compatible API
+- [ ] Read/compute overlap and prefetch-depth tuning from the baseline counters
+- [ ] Cross-request batching aligned by layer
+- [x] Quantized tensor types: Q8_0, Q4_K, Q5_K, Q6_K (verified bit-exact against the llama.cpp reference on real models)
+- [x] Qwen3-MoE graph: top-k router over streamed expert slabs, per-head QK-norm, untied head — Qwen3-30B-A3B Q4_K_M runs end-to-end (17.4 GB file, ~1.8 GiB of RAM)
+- [ ] MoE routing → expert prefetch lists (where the architecture pays off most)
+- [ ] More model families (the old Gemma prototype is the first candidate to port)
 - [ ] `stratum pull` — fetch a model into a directory
-- [ ] Multiple model architectures
 
 ## Model support
 
-The engine ships **without weights**. `stratum pull` fetches whichever supported
-model you want into a directory you choose, so the repository stays small and no
-model licence travels with the code.
-
-Support is bounded by **architecture**, not size or brand: every model family has
-its own graph shape, and each must be implemented. MoE families come first,
-because that is where the design pays off.
+The engine ships **without weights**. Support is bounded by **architecture**,
+not size or brand: each model family has its own graph shape and must be
+implemented against the same storage contract. Llama-family GGUF (F32/F16/BF16,
+plus the K-quants) and Qwen3-MoE (`qwen3moe`) are complete paths; the memory
+cost is bounded by context length, not model size, which is the point of the
+architecture. On a MoE model the always-active weights go through the page
+cache and the selected expert slabs stream from storage, so a 30B-A3B model
+runs in under 2 GiB of RAM.
 
 ## Licence
 
