@@ -279,7 +279,10 @@ fn run_worker(
         let tile = crate::planner::Tile {
             range: crate::storage::ByteRange::new(share.offset, share.len)
                 .map_err(|_| ComputeError::BlockGeometry("share range overflows".into()))?,
-            row_begin: share.row_begin as u64,
+            // The endpoint indexes its accumulator with the tile's
+            // row_begin, and here the accumulator is the share-local
+            // output, so the share's tile starts at row zero.
+            row_begin: 0,
             rows: share.rows as u64,
             col_begin: 0,
             cols: phase.cols,
