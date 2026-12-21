@@ -60,6 +60,21 @@ impl MmapWeightSource {
                 libc::MADV_HUGEPAGE,
             );
         }
+        // Stop fault-around readahead: the access pattern is slab-granular
+        // (whole expert slabs, chosen by the router), so the kernel's
+        // neighbourhood read on a miss pulls in megabytes of neighbouring
+        // slabs nobody routed to. Measured on the reference server, that
+        // flood read 74 GB from storage for a 2 GB-per-token hot set and
+        // evicted the hot slabs out of the page cache, so every token
+        // re-faulted them from disk. Reads are exact; prefetching happens
+        // where the routing is known.
+        unsafe {
+            libc::madvise(
+                ptr as *mut libc::c_void,
+                len as usize,
+                libc::MADV_RANDOM,
+            );
+        }
         Ok(Self {
             file,
             ptr: ptr as *mut u8,

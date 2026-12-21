@@ -1090,6 +1090,7 @@ impl Qwen3MoeRuntime {
         let cfg = self.cfg;
         let phase = std::env::var_os("STRATUM_PHASE_STATS").is_some();
         let prefilling = PREFILLING.load(std::sync::atomic::Ordering::Relaxed);
+        self.prefetch_experts(layer, routed.keys().copied());
         let t_prep = std::time::Instant::now();
         let mut matvec_us = 0u64;
         let mut moe = vec![vec![0f32; cfg.n_embd]; h2s.len()];
@@ -1160,6 +1161,42 @@ impl Qwen3MoeRuntime {
             }
         }
         Ok(moe)
+    }
+
+    /// Start the kernel reading the routed experts' slabs into the page
+    /// cache. The call returns immediately; the pool's reads then land on
+    /// pages already in flight or resident, and - fault-around being off -
+    /// nothing beyond the routed slabs is read, so the cache keeps exactly
+    /// the hot set between tokens.
+    fn prefetch_experts(&self, layer: usize, experts: impl Iterator<Item = usize>) {
+        let experts: Vec<usize> = experts.collect();
+        if experts.is_empty() {
+            return;
+        }
+        for kind in 0..3 {
+            let name = slab_name(layer, kind);
+            let Some(t) = self.pinned.tensor_info(&name) else {
+                continue;
+            };
+            if t.dims.len() != 3 {
+                continue;
+            }
+            let Ok(dtype) = dtype_of(t.dtype, &name) else {
+                continue;
+            };
+            let (bs, bb) = dtype.block();
+            let (cols, rows) = (t.dims[0], t.dims[1]);
+            if cols % bs != 0 {
+                continue;
+            }
+            let slab = rows * (cols / bs * bb);
+            for e in experts.iter() {
+                if !self.expert_pinned[layer][kind][*e] {
+                    self.streamed
+                        .advise_willneed(t.offset + *e as u64 * slab, slab);
+                }
+            }
+        }
     }
 
     /// Read one whole 1-D tensor (a norm) as f32 from the pinned source.
