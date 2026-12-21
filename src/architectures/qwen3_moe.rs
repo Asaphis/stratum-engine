@@ -290,6 +290,20 @@ impl Qwen3MoeRuntime {
         cached: bool,
         ram_budget: u64,
     ) -> Result<Self, InferenceError> {
+        Self::open_with_pinning(path, max_context, threads, cached, ram_budget, None)
+    }
+
+    /// [`Self::open_with`] with an explicit expert-pinning decision:
+    /// `None` follows the default (page-cache LRU for MoE, round-robin
+    /// budget fill only when asked), `Some(true)`/`Some(false)` force it.
+    fn open_with_pinning(
+        path: &Path,
+        max_context: usize,
+        threads: usize,
+        cached: bool,
+        ram_budget: u64,
+        force_pin: Option<bool>,
+    ) -> Result<Self, InferenceError> {
         let threads = if threads == 0 {
             Self::default_threads()
         } else {
@@ -386,7 +400,10 @@ impl Qwen3MoeRuntime {
             pinned_slabs = total_slabs;
             pinned_bytes = always_active
                 + slab_list.iter().map(|(_, _, _, s)| *s).sum::<u64>();
-        } else if total_slabs == 0 || std::env::var_os("STRATUM_PIN_EXPERTS").is_some() {
+        } else if total_slabs == 0
+            || force_pin
+                .unwrap_or_else(|| std::env::var_os("STRATUM_PIN_EXPERTS").is_some())
+        {
             let mut budget = ram_budget.saturating_sub(always_active);
             pinned_bytes = always_active;
             // Fill round-robin by expert index, so every layer keeps an
@@ -2270,8 +2287,18 @@ pub(crate) mod tests {
             .filter(|(n, _)| !n.contains("exps"))
             .map(|(_, d)| d.len() as u64 * 4)
             .sum();
+        // Default for a MoE model: no slab pinning, the page cache keeps
+        // the hot set.
         let rt =
-            Qwen3MoeRuntime::open_with(&p, usize::MAX, 0, false, always + 6144).unwrap();
+            Qwen3MoeRuntime::open_with_pinning(&p, usize::MAX, 0, false, always + 6144, None)
+                .unwrap();
+        assert_eq!(rt.pinned_slabs, 0);
+        assert_eq!(rt.pinned_bytes, always);
+        // Asked for the budget fill: whole slabs round-robin by expert
+        // index so every layer keeps the same experts pinned.
+        let rt =
+            Qwen3MoeRuntime::open_with_pinning(&p, usize::MAX, 0, false, always + 6144, Some(true))
+                .unwrap();
         assert_eq!(rt.pinned_slabs, 4);
         assert_eq!(rt.total_slabs, LAYERS * 3 * EXPERTS);
         assert!(rt.expert_pinned[0][0][0], "layer 0 gate e0 pinned");
@@ -2281,7 +2308,15 @@ pub(crate) mod tests {
         assert!(!rt.expert_pinned[0][2][0], "5th slab beyond budget");
         assert!(!rt.expert_pinned[0][0][1], "e1 is after e0 in round-robin order");
         // Everything fits: every slab pinned.
-        let full = Qwen3MoeRuntime::open_with(&p, usize::MAX, 0, false, u64::MAX).unwrap();
+        let full = Qwen3MoeRuntime::open_with_pinning(
+            &p,
+            usize::MAX,
+            0,
+            false,
+            u64::MAX,
+            Some(true),
+        )
+        .unwrap();
         assert_eq!(full.pinned_slabs, full.total_slabs);
         assert!(full.expert_pinned[LAYERS - 1][2][EXPERTS - 1]);
         // Forward still matches the reference with a partial pin: the pin
