@@ -237,6 +237,12 @@ pub struct Qwen3MoeRuntime {
     expert_pinned: Vec<[Vec<bool>; 3]>,
     /// Bytes of weights the budget covered.
     pinned_bytes: u64,
+    /// Total bytes mlock may pin (always-active weights included):
+    /// the RAM budget, capped by the container limit with headroom for
+    /// the KV cache, activations and the rest of the machine.
+    pin_budget: u64,
+    /// Bytes currently mlocked.
+    mlocked_bytes: u64,
     /// Expert slabs covered by the budget.
     pinned_slabs: usize,
     /// All expert slabs there are.
@@ -481,6 +487,44 @@ impl Qwen3MoeRuntime {
             }
         }
 
+        // The pin budget: the RAM budget capped by the container's memory
+        // limit, with room for the KV cache, activations and everything
+        // else on the machine. Over-committing turns pinning into swap.
+        let limit = system_memory_limit_bytes().unwrap_or(u64::MAX);
+        let pin_budget = ram_budget
+            .min(limit)
+            .saturating_sub(2 * 1024 * 1024 * 1024)
+            .max(always_active);
+        let mut mlocked_bytes = 0u64;
+        if !cached {
+            for layer in 0..cfg.layers {
+                for name in [
+                    format!("blk.{layer}.attn_q.weight"),
+                    format!("blk.{layer}.attn_k.weight"),
+                    format!("blk.{layer}.attn_v.weight"),
+                    format!("blk.{layer}.attn_output.weight"),
+                    format!("blk.{layer}.attn_norm.weight"),
+                    format!("blk.{layer}.attn_q_norm.weight"),
+                    format!("blk.{layer}.attn_k_norm.weight"),
+                    format!("blk.{layer}.ffn_norm.weight"),
+                    format!("blk.{layer}.ffn_gate_inp.weight"),
+                ] {
+                    if let Some(t) = pinned.tensor_info(&name) {
+                        if pinned.lock(t.offset, t.n_bytes).is_ok() {
+                            mlocked_bytes += t.n_bytes;
+                        }
+                    }
+                }
+            }
+            for name in ["token_embd.weight", "output.weight", "output_norm.weight"] {
+                if let Some(t) = pinned.tensor_info(name) {
+                    if pinned.lock(t.offset, t.n_bytes).is_ok() {
+                        mlocked_bytes += t.n_bytes;
+                    }
+                }
+            }
+        }
+
         let kv_context = cfg.context.min(max_context);
         if kv_context == 0 {
             return Err(InferenceError::Unsupported(
@@ -502,6 +546,8 @@ impl Qwen3MoeRuntime {
             streamed,
             expert_pinned,
             pinned_bytes,
+            pin_budget,
+            mlocked_bytes,
             pinned_slabs,
             total_slabs,
             expert_hits: vec![vec![0u64; cfg.experts]; cfg.layers],
@@ -527,8 +573,80 @@ impl Qwen3MoeRuntime {
     /// dropped, so the resident set tracks the hot set. Routing is
     /// heavily skewed, so this lifts RAM coverage far above the flat
     /// expert-count share the budget buys.
+    /// Frequency-ranked real pinning for the LRU regime: mlock the hot
+    /// experts' slabs within the pin budget. Locked pages cannot be
+    /// reclaimed, so the hot set stops paying storage on every token; the
+    /// streamed residue is what the budget could not cover.
+    /// `STRATUM_MLOCK=0` keeps the LRU regime without locking.
+    fn repin_lock_hot(&mut self) {
+        if std::env::var_os("STRATUM_MLOCK").map(|v| v == "0").unwrap_or(false) {
+            return;
+        }
+        let slab_budget = self.pin_budget.saturating_sub(self.mlocked_bytes);
+        let per_layer = slab_budget / self.cfg.layers.max(1) as u64;
+        if per_layer == 0 {
+            return;
+        }
+        let slab_kinds = ["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"];
+        for layer in 0..self.cfg.layers {
+            let n_experts = self.expert_pinned[layer][0].len();
+            let mut order: Vec<usize> = (0..n_experts).collect();
+            order.sort_by_key(|&e| std::cmp::Reverse(self.expert_hits[layer][e]));
+            let mut layer_bytes = 0u64;
+            for &e in order.iter() {
+                let mut slabs = Vec::with_capacity(3);
+                let mut total = 0u64;
+                for (kind, suffix) in slab_kinds.iter().enumerate() {
+                    if self.expert_pinned[layer][kind][e] {
+                        continue;
+                    }
+                    let name = format!("blk.{layer}.{suffix}");
+                    let Some(t) = self.pinned.tensor_info(&name) else {
+                        continue;
+                    };
+                    if t.dims.len() != 3 {
+                        continue;
+                    }
+                    let Ok(dtype) = dtype_of(t.dtype, &name) else {
+                        continue;
+                    };
+                    let (bs, bb) = dtype.block();
+                    let (cols, rows) = (t.dims[0], t.dims[1]);
+                    if cols % bs != 0 {
+                        continue;
+                    }
+                    let slab = rows * (cols / bs * bb);
+                    slabs.push((kind, t.offset + e as u64 * slab, slab));
+                    total += slab;
+                }
+                if total == 0 || layer_bytes + total > per_layer {
+                    continue;
+                }
+                let mut all_locked = true;
+                for (kind, offset, slab) in &slabs {
+                    if self.streamed.lock(*offset, *slab).is_ok() {
+                        self.expert_pinned[layer][*kind][e] = true;
+                    } else {
+                        all_locked = false;
+                    }
+                }
+                if all_locked {
+                    layer_bytes += total;
+                }
+                if layer_bytes >= per_layer {
+                    break;
+                }
+            }
+            self.mlocked_bytes += layer_bytes;
+        }
+    }
+
     pub fn repin_by_frequency(&mut self) {
-        if self.cached || self.pinned_slabs == 0 {
+        if self.cached {
+            return;
+        }
+        if self.pinned_slabs == 0 {
+            self.repin_lock_hot();
             return;
         }
         let per_layer = (self.pinned_slabs / self.cfg.layers / 3).max(1);
@@ -2375,4 +2493,22 @@ pub(crate) mod tests {
         assert!(matches!(err, InferenceError::Unsupported(_)));
         std::fs::remove_file(p).ok();
     }
+}
+
+/// The container's memory limit, when one is set: the cgroup v2 `max`
+/// value, falling back to cgroup v1. `None` when unlimited or unknown.
+fn system_memory_limit_bytes() -> Option<u64> {
+    if let Ok(txt) = std::fs::read_to_string("/sys/fs/cgroup/memory.max") {
+        let txt = txt.trim();
+        if txt != "max" {
+            return txt.parse::<u64>().ok();
+        }
+    }
+    if let Ok(txt) = std::fs::read_to_string("/sys/fs/cgroup/memory/memory.limit_in_bytes") {
+        let v: u64 = txt.trim().parse().unwrap_or(u64::MAX);
+        if v < (1 << 60) {
+            return Some(v);
+        }
+    }
+    None
 }

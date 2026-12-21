@@ -183,6 +183,15 @@ pub trait WeightSource: Send + Sync {
     /// without a cache.
     fn advise_dontneed(&self, _offset: u64, _len: u64) {}
 
+    /// Pin the range's pages in RAM. Returns Err when the kernel refuses
+    /// (over-commit); the default never pins.
+    fn lock(&self, _offset: u64, _len: u64) -> Result<(), std::io::Error> {
+        Ok(())
+    }
+
+    /// Release a pin taken with [`Self::lock`].
+    fn unlock(&self, _offset: u64, _len: u64) {}
+
     /// Fill the leading `range.len()` bytes of `out` from `range`.
     ///
     /// `out` may be larger than the range (a leased buffer is typically a

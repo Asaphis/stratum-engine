@@ -99,6 +99,16 @@ impl GgufModelSource {
         self.source.advise_dontneed(offset, len);
     }
 
+    /// Pin a range's pages in RAM (mlock through the mmap source).
+    pub fn lock(&self, offset: u64, len: u64) -> Result<(), std::io::Error> {
+        self.source.lock(offset, len)
+    }
+
+    /// Release the pin on a range.
+    pub fn unlock(&self, offset: u64, len: u64) {
+        self.source.unlock(offset, len);
+    }
+
     /// Bytes before the first tensor: header, metadata key/values, and the
     /// tensor table. This is what parsing holds in memory for the model's
     /// lifetime.

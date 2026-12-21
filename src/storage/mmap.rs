@@ -121,6 +121,41 @@ impl MmapWeightSource {
         }
     }
 
+    /// Fault the range in and pin its pages: mlocked page-cache pages
+    /// cannot be reclaimed, which is the only pinning the kernel honours.
+    /// Errors (over-commit) are reported; callers treat a locked slab as
+    /// resident only when this returns Ok.
+    pub fn lock(&self, offset: u64, len: u64) -> Result<(), std::io::Error> {
+        if self.ptr.is_null() || offset >= self.len {
+            return Ok(());
+        }
+        let len = len.min(self.len - offset) as usize;
+        if len == 0 {
+            return Ok(());
+        }
+        let rc = unsafe {
+            libc::mlock(self.ptr.add(offset as usize) as *const libc::c_void, len)
+        };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// Release the pin: the pages stay cached but become evictable again.
+    pub fn unlock(&self, offset: u64, len: u64) {
+        if self.ptr.is_null() || offset >= self.len {
+            return;
+        }
+        let len = len.min(self.len - offset) as usize;
+        if len == 0 {
+            return;
+        }
+        unsafe {
+            libc::munlock(self.ptr.add(offset as usize) as *const libc::c_void, len);
+        }
+    }
+
     fn slice(&self, offset: u64, len: u64) -> Option<&[u8]> {
         if self.ptr.is_null() || offset.checked_add(len)? > self.len {
             return None;
