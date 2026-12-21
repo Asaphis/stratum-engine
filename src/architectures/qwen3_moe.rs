@@ -496,7 +496,7 @@ impl Qwen3MoeRuntime {
             .saturating_sub(2 * 1024 * 1024 * 1024)
             .max(always_active);
         let mut mlocked_bytes = 0u64;
-        if !cached {
+        if !cached && std::env::var_os("STRATUM_MLOCK").map(|v| v == "1").unwrap_or(false) {
             for layer in 0..cfg.layers {
                 for name in [
                     format!("blk.{layer}.attn_q.weight"),
@@ -576,10 +576,13 @@ impl Qwen3MoeRuntime {
     /// Frequency-ranked real pinning for the LRU regime: mlock the hot
     /// experts' slabs within the pin budget. Locked pages cannot be
     /// reclaimed, so the hot set stops paying storage on every token; the
-    /// streamed residue is what the budget could not cover.
-    /// `STRATUM_MLOCK=0` keeps the LRU regime without locking.
+    /// streamed residue is what the budget could not cover. Off by
+    /// default: under a tight cgroup limit the locked pages push the
+    /// container into reclaim storms that cost more than the refaults
+    /// they prevent (measured: 1.9 tok/s locked vs 3.1 unlocked on the
+    /// reference server). `STRATUM_MLOCK=1` enables it.
     fn repin_lock_hot(&mut self) {
-        if std::env::var_os("STRATUM_MLOCK").map(|v| v == "0").unwrap_or(false) {
+        if !std::env::var_os("STRATUM_MLOCK").map(|v| v == "1").unwrap_or(false) {
             return;
         }
         let slab_budget = self.pin_budget.saturating_sub(self.mlocked_bytes);
